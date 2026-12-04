@@ -1,0 +1,15 @@
+hub/zig-out/
+hub/.zig-cache/
+node_modules/
+*.tgz
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.env
+.env.*
+.test-home/
+*.bundle

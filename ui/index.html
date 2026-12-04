@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="color-scheme" content="dark light" />
+<meta name="theme-color" content="#0d0e12" media="(prefers-color-scheme: dark)" />
+<meta name="theme-color" content="#f7f7f9" media="(prefers-color-scheme: light)" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="referrer" content="no-referrer" />
+<title>DSH Fleet</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="styles.css" />
+<script>
+	// apply the persisted theme before first paint
+	try { document.documentElement.dataset.theme = localStorage.getItem('fleet.theme') || 'dark' } catch (e) {}
+</script>
+<script type="importmap">
+{
+	"imports": {
+		"preact": "./vendor/preact.mjs",
+		"preact/hooks": "./vendor/preact-hooks.mjs",
+		"htm": "./vendor/htm.mjs",
+		"marked": "./vendor/marked.mjs",
+		"dompurify": "./vendor/purify.mjs"
+	}
+}
+</script>
+<link rel="modulepreload" href="vendor/preact.mjs" />
+<link rel="modulepreload" href="vendor/preact-hooks.mjs" />
+<link rel="modulepreload" href="vendor/htm.mjs" />
+<link rel="modulepreload" href="lib/store.js" />
+<link rel="modulepreload" href="lib/live.js" />
+<link rel="modulepreload" href="lib/transcript.js" />
+</head>
+<body>
+<div id="app"><div class="boot">DSH Fleet</div></div>
+<noscript>DSH Fleet needs JavaScript.</noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>

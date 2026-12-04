@@ -1,0 +1,147 @@
+// Run: node ui/lib/transcript.test.mjs
+// Replays the captured session/follow frames from docs/dsh-wire-fixtures.jsonl through the
+// pure transcript reducer and checks the rendered items.
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import assert from 'node:assert/strict'
+import { emptyTranscript, applyFrame, buildItems, prependRecords, addEvents, isHiddenUserMessage } from './transcript.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const fixtures = join(here, '..', '..', 'docs', 'dsh-wire-fixtures.jsonl')
+const rows = readFileSync(fixtures, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+// "session/follow" is the live capture; "session/follow#2" is a later re-follow snapshot of the same session.
+const follow = rows.filter((r) => r.kind === 'session/follow').map((r) => r.data)
+const refollow = rows.filter((r) => r.kind === 'session/follow#2').map((r) => r.data)
+assert.ok(follow.length > 50, 'fixture has session/follow frames')
+
+let passed = 0
+function test(name, fn) {
+	try { fn(); passed++; console.log('ok  -', name) } catch (e) { console.error('FAIL -', name); throw e }
+}
+
+function replay(frames) {
+	let tr = emptyTranscript()
+	for (const f of frames) tr = applyFrame(tr, f)
+	return tr
+}
+
+function checkFinal(items, label) {
+	const users = items.filter((i) => i.kind === 'user')
+	assert.equal(users.length, 1, label + ': exactly one visible user message (runtime context hidden)')
+	assert.match(users[0].text, /^Do three things in order\./)
+	const toolItems = items.filter((i) => i.kind === 'tool')
+	assert.equal(toolItems.length, 2, label + ': two tool calls')
+	for (const t of toolItems) {
+		assert.equal(t.name, 'run_code')
+		assert.ok(t.result, label + ': tool ' + t.callId + ' paired with its result')
+		assert.equal(t.result.isError, false)
+		assert.ok(t.code && t.code.includes('tools.'), 'run_code exposes code')
+	}
+	const [q, b] = toolItems
+	assert.equal(q.summary, 'Ask user to pick a color')
+	assert.match(q.result.text, /"selected"/)
+	assert.match(q.result.text, /Red/)
+	assert.equal(q.subcalls.length, 1)
+	assert.equal(q.subcalls[0].name, 'ask_user_question')
+	assert.equal(q.subcalls[0].done, true)
+	assert.equal(b.summary, 'Run the fleet probe shell command')
+	assert.match(b.result.text, /fleet-42/)
+	const assistant = items.filter((i) => i.kind === 'assistant')
+	assert.equal(assistant.length, 1)
+	assert.ok(assistant[0].text.startsWith('You picked **Red**'), 'final assistant text')
+	assert.ok(items.some((i) => i.kind === 'reasoning'), 'reasoning item present')
+	assert.ok(items.some((i) => i.kind === 'turn'), 'turn boundary')
+	assert.ok(items.some((i) => i.kind === 'turn-end' && i.reason === 'completed'))
+	assert.equal(items.filter((i) => i.kind === 'stream').length, 0, label + ': no provisional bubble left')
+	// order: user < tool1 < tool2 < assistant
+	const idx = (it) => items.indexOf(it)
+	assert.ok(idx(users[0]) < idx(q) && idx(q) < idx(b) && idx(b) < idx(assistant[0]))
+}
+
+test('live replay of first follow (snapshot + events + assistant streams)', () => {
+	const first = []
+	for (const f of follow) { if (f.type === 'snapshot' && first.length) break; first.push(f) }
+	const tr = replay(first)
+	assert.equal(tr.events[tr.events.length - 1].seq, 30)
+	checkFinal(buildItems(tr), 'live')
+})
+
+test('hidden noise is filtered', () => {
+	const tr = replay(follow.filter((f) => f.type !== 'snapshot' || f.records.length <= 3))
+	const items = buildItems(tr)
+	const blob = JSON.stringify(items)
+	assert.ok(!blob.includes('Current runtime context'))
+	assert.ok(!blob.includes('Create a concise title'))
+	assert.ok(!blob.includes('You are an AI agent powered by DeepSeek Harness'))
+})
+
+test('second follow snapshot alone yields the same transcript', () => {
+	const snaps = refollow.filter((f) => f.type === 'snapshot')
+	assert.equal(snaps.length, 1)
+	checkFinal(buildItems(replay([snaps[0]])), 'snapshot')
+})
+
+test('dedupe by seq: replaying the frames twice changes nothing', () => {
+	const first = []
+	for (const f of follow) { if (f.type === 'snapshot' && first.length) break; first.push(f) }
+	const once = buildItems(replay(first))
+	const twice = buildItems(replay([...first, ...first.filter((f) => f.type === 'event')]))
+	assert.deepEqual(twice.map((i) => i.key), once.map((i) => i.key))
+})
+
+test('provisional streaming bubble assembles deltas then disappears', () => {
+	const first = []
+	for (const f of follow) { if (f.type === 'snapshot' && first.length) break; first.push(f) }
+	// stop right after the last text-delta of the final attempt
+	const lastDelta = first.map((f, i) => (f.type === 'assistant-stream' && f.frame.chunk && f.frame.chunk.type === 'text-delta' ? i : -1)).filter((i) => i >= 0).pop()
+	const items = buildItems(replay(first.slice(0, lastDelta + 1)))
+	const s = items.filter((i) => i.kind === 'stream')
+	assert.equal(s.length, 1)
+	const text = s[0].blocks.find((b) => b.type === 'text')
+	const reasoning = s[0].blocks.find((b) => b.type === 'reasoning')
+	assert.ok(text.text.startsWith('You picked **Red**'))
+	assert.ok(reasoning.text.startsWith('The exit code'))
+	// tool-call deltas assemble as well
+	const firstToolEnd = first.findIndex((f) => f.type === 'assistant-stream' && f.frame.chunk && f.frame.chunk.type === 'tool-call-delta')
+	const it2 = buildItems(replay(first.slice(0, firstToolEnd + 5))).find((i) => i.kind === 'stream')
+	assert.equal(it2.blocks[0].type, 'tool-call')
+	assert.equal(it2.blocks[0].name, 'run_code')
+})
+
+test('surfaceOp replace drops the range then appends', () => {
+	let list = addEvents([], [{ seq: 1, type: 'a' }, { seq: 2, type: 'b' }, { seq: 3, type: 'c' }, { seq: 5, type: 'e' }])
+	list = addEvents(list, [{ seq: 6, type: 'compact', surfaceOp: { op: 'replace', startSeq: 2, endSeq: 5 } }])
+	assert.deepEqual(list.map((e) => e.seq), [1, 6])
+})
+
+test('prependRecords merges older page', () => {
+	const snap = refollow.find((f) => f.type === 'snapshot')
+	const all = snap.records
+	const tail = { ...snap, records: all.slice(20), hasMore: true }
+	let tr = replay([tail])
+	assert.equal(tr.hasMore, true)
+	tr = prependRecords(tr, all.slice(0, 20), false)
+	assert.equal(tr.hasMore, false)
+	checkFinal(buildItems(tr), 'paged')
+})
+
+test('runtime-context detection', () => {
+	assert.equal(isHiddenUserMessage({ content: [{ type: 'text', text: 'Current runtime context. x' }], source: { kind: 'user' } }), true)
+	assert.equal(isHiddenUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'plugin' } }), true)
+	assert.equal(isHiddenUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), false)
+})
+
+test('DSH 0.2 tool/result (message-level toolCallId, meta on the event) pairs with its call', () => {
+	let tr = applyFrame(emptyTranscript(), { type: 'snapshot', header: {}, records: [] })
+	tr = applyFrame(tr, { type: 'event', event: { type: 'tool/call', seq: 1, data: { callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'Get-Date', description: 'date' }) } } })
+	tr = applyFrame(tr, { type: 'event', event: { type: 'tool/result', seq: 2, data: { message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', content: [{ type: 'text', text: 'Thursday\r\n[exit code: 1]' }], isError: false }, meta: { cwd: 'C:\\code' } } } })
+	const items = buildItems(tr).filter((i) => i.kind === 'tool')
+	assert.equal(items.length, 1)
+	assert.equal(items[0].name, 'pwsh')
+	assert.ok(items[0].result && items[0].result.text.startsWith('Thursday'))
+	assert.equal(items[0].result.meta.cwd, 'C:\\code')
+	assert.equal(items[0].orphan, undefined)
+})
+
+console.log(`\n${passed} tests passed`)

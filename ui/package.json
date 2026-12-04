@@ -1,0 +1,9 @@
+{
+	"name": "dsh-fleet-ui",
+	"private": true,
+	"type": "module",
+	"description": "DSH Fleet browser UI (no build step; served statically by the hub)",
+	"scripts": {
+		"test": "node lib/transcript.test.mjs && node lib/cursor.test.mjs && node lib/repos.test.mjs && node lib/clickup.test.mjs && node lib/seen.test.mjs && node lib/diff.test.mjs && node lib/highlight.test.mjs && node lib/workbench.test.mjs && node lib/usage.test.mjs && node lib/shell.test.mjs && node lib/errors.test.mjs && node lib/images.test.mjs && node lib/readbytes.test.mjs && node lib/spotify.test.mjs && node lib/youtube.test.mjs && node lib/twitter.test.mjs && node lib/todos.test.mjs && node lib/nav.test.mjs && node lib/keys.test.mjs && node --import ./lib/test-importmap.mjs --test lib/composer-bus.test.mjs lib/prefs.test.mjs lib/harness.test.mjs"
+	}
+}

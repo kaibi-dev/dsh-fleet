@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# DSH Fleet agent installer for macOS and Linux.
+#
+# Served by the DSH Fleet hub at GET /install/<code>/install.sh with these values filled in:
+#   hub (https)   __HUB_HTTP__
+#   hub (wss)     __HUB_WS__
+#   enroll code   __CODE__
+#   label         __LABEL__
+#
+# Usage:
+#   curl -fsSL __HUB_HTTP__/install/__CODE__/install.sh | bash
+#   curl -fsSL __HUB_HTTP__/install/__CODE__/install.sh | bash -s -- --uninstall
+#   bash ~/.dsh/fleet/install.sh --uninstall       (saved copy; works after the code expires)
+#
+# Options:  --profile desktop|web   --uninstall   --no-verify   --yes   --help
+# Env:      DSH_HOME (default ~/.dsh), FLEET_PROFILE (desktop|web), FLEET_YES=1, NO_COLOR=1,
+#           FLEET_ALLOW_HUB_HOST=1 (install the plugin even on the hub's own machine)
+#
+# Exit codes: 0 ok, 1 error, 2 usage, 3 user action needed, 4 installed but not verified.
+set -euo pipefail
+
+HUB_HTTP='__HUB_HTTP__'
+HUB_WS='__HUB_WS__'
+CODE='__CODE__'
+LABEL='__LABEL__'
+PKG='dsh-fleet-agent'
+
+# ---------- output ----------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+	C_RED=$'\033[31m' C_GRN=$'\033[32m' C_YEL=$'\033[33m' C_BLU=$'\033[34m' C_BLD=$'\033[1m' C_DIM=$'\033[2m' C_OFF=$'\033[0m'
+else
+	C_RED='' C_GRN='' C_YEL='' C_BLU='' C_BLD='' C_DIM='' C_OFF=''
+fi
+step() { printf '\n%s==>%s %s%s%s\n' "$C_BLU" "$C_OFF" "$C_BLD" "$*" "$C_OFF"; }
+info() { printf '    %s\n' "$*"; }
+ok()   { printf '%s  ✓%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+warn() { printf '%s  !%s %s\n' "$C_YEL" "$C_OFF" "$*" >&2; }
+err()  { printf '%s  ✗ %s%s\n' "$C_RED" "$*" "$C_OFF" >&2; }
+die()  { local code=$1; shift; err "$*"; exit "$code"; }
+hint() { printf '%s    %s%s\n' "$C_DIM" "$*" "$C_OFF"; }
+
+usage() {
+	cat <<'USAGE'
+Usage: install.sh [--profile desktop|web] [--uninstall] [--no-verify] [--yes]
+
+  --profile P    DSH profile to install into (default: desktop if present, else web;
+                 env FLEET_PROFILE does the same)
+  --uninstall    remove the plugin and delete $DSH_HOME/fleet-agent.json
+  --no-verify    do not wait for the hub to see this machine
+  --yes          do not ask for confirmation (env FLEET_YES=1)
+USAGE
+}
+
+# ---------- args ----------
+MODE=install
+VERIFY=1
+ASSUME_YES=${FLEET_YES:-}
+PROFILE=${FLEET_PROFILE:-}
+while [ $# -gt 0 ]; do
+	case $1 in
+		--uninstall) MODE=uninstall ;;
+		--no-verify) VERIFY=0 ;;
+		--yes|-y) ASSUME_YES=1 ;;
+		--profile) [ $# -ge 2 ] || die 2 "--profile needs a value (desktop or web)"; PROFILE=$2; shift ;;
+		--profile=*) PROFILE=${1#--profile=} ;;
+		-h|--help) usage; exit 0 ;;
+		*) usage >&2; die 2 "unknown argument: $1" ;;
+	esac
+	shift
+done
+case $PROFILE in ''|desktop|web) ;; *) die 2 "FLEET_PROFILE/--profile must be 'desktop' or 'web' (got '$PROFILE')" ;; esac
+
+# ---------- environment ----------
+OS=$(uname -s)
+case $OS in Darwin|Linux) ;; *) die 1 "unsupported OS '$OS' (use install.ps1 on Windows)" ;; esac
+DSH_HOME=${DSH_HOME:-$HOME/.dsh}
+DSH_HOME=${DSH_HOME%/}
+FLEET_DIR=$DSH_HOME/fleet
+CFG=$DSH_HOME/fleet-agent.json
+TGZ=$FLEET_DIR/$PKG.tgz
+LOG=$DSH_HOME/fleet-agent.log
+
+# Interactive input comes from the terminal even under "curl ... | bash".
+have_tty() { [ -t 0 ] || { [ -e /dev/tty ] && (: </dev/tty) 2>/dev/null; }; }
+read_tty() { REPLY=''; if [ -t 0 ]; then read -r REPLY || true; else read -r REPLY </dev/tty || true; fi; }
+confirm() { # confirm "question" -> 0 yes
+	[ -n "$ASSUME_YES" ] && return 0
+	have_tty || return 1
+	printf '%s    %s [y/N] %s' "$C_BLD" "$1" "$C_OFF"; read_tty
+	case $REPLY in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+http_get() { # http_get URL OUTFILE
+	curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$2" "$1"
+}
+
+desktop_pids() {
+	# The app bundle, its helpers and its headless host processes.
+	pgrep -f 'DeepSeek Harness|dsh-desktop|DeepSeekHarness' 2>/dev/null || true
+}
+
+# Candidate dsh commands, best first. The Desktop-bundled command (what "Manage dsh
+# Command…" installs) is the one that may manage the "desktop" profile; an npm-installed
+# CLI refuses that profile.
+find_dsh() { # find_dsh PROFILE -> prints a path
+	local want=$1 c
+	local -a cands=()
+	if [ "$want" = desktop ]; then
+		cands+=(/usr/local/bin/dsh
+			"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+			"$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh")
+	fi
+	c=$(command -v dsh 2>/dev/null || true)
+	if [ -n "$c" ]; then cands+=("$c"); fi
+	cands+=(/usr/local/bin/dsh "$HOME/.local/bin/dsh")
+	for c in "${cands[@]}"; do
+		if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+	done
+	return 1
+}
+
+dsh_cli_hint() {
+	if [ "$1" = desktop ]; then
+		info "The 'dsh' command is installed by DSH Desktop itself:"
+		info "  open DSH Desktop → application menu → \"Manage dsh Command…\" → Install"
+		info "  (macOS installs /usr/local/bin/dsh), then FULLY quit Desktop and re-run this script."
+	else
+		info "Install the DSH CLI (Node.js 24+):  npm install -g @deepseek-ai/dsh pnpm"
+	fi
+}
+
+run_dsh_plugin() { # run_dsh_plugin DSH PROFILE ARGS...
+	local dsh=$1 prof=$2; shift 2
+	local out rc=0
+	hint "\$ dsh plugin --profile $prof $*"
+	out=$(mktemp "${TMPDIR:-/tmp}/fleet-dsh.XXXXXX")
+	"$dsh" plugin --profile "$prof" "$@" >"$out" 2>&1 </dev/null || rc=$?
+	sed 's/^/    │ /' "$out"
+	if [ $rc -ne 0 ]; then
+		if grep -q 'managed exclusively by the Electron' "$out"; then
+			err "this dsh ($dsh) is the npm CLI, which cannot manage the Desktop profile"
+			dsh_cli_hint desktop
+		elif grep -qi 'pnpm.*not found\|pnpm was not found' "$out"; then
+			err "dsh needs pnpm on PATH:  npm install -g pnpm   (or: corepack enable pnpm)"
+		elif grep -q 'Open DeepSeek Harness Desktop once' "$out"; then
+			err "the desktop profile is not initialized: open DSH Desktop once, fully quit it, re-run"
+		elif grep -q 'incompatible' "$out"; then
+			err "DSH refused the plugin as incompatible with this DSH version (see the allow-version hint above)"
+		fi
+	fi
+	rm -f "$out"
+	return $rc
+}
+
+pick_profile() {
+	if [ -n "$PROFILE" ]; then return 0; fi
+	if [ -f "$DSH_HOME/profiles/desktop/package.json" ]; then PROFILE=desktop
+	elif [ -d "$DSH_HOME/profiles/web" ]; then PROFILE=web
+	elif [ "$OS" = Darwin ]; then PROFILE=desktop
+	else PROFILE=web
+	fi
+}
+
+# Wait for DSH Desktop to be fully quit before touching its profile.
+wait_desktop_quit() {
+	[ -n "$(desktop_pids)" ] || return 0
+	warn "DSH Desktop is running. It must be FULLY quit before its plugins can change."
+	info "macOS: DeepSeek Harness menu → Quit (⌘Q); closing the window is not enough."
+	if ! have_tty; then
+		die 3 "no terminal to wait on: fully quit DSH Desktop, then re-run this command"
+	fi
+	while [ -n "$(desktop_pids)" ]; do
+		printf '%s    Press Enter once DSH Desktop is quit (Ctrl-C to abort)… %s' "$C_BLD" "$C_OFF"; read_tty
+		if [ -n "$(desktop_pids)" ]; then
+			warn "still running (pids: $(desktop_pids | tr '\n' ' '))"
+			hint "a stale background host may linger; look for 'DeepSeek Harness' in Activity Monitor"
+		fi
+	done
+	ok "DSH Desktop is not running"
+}
+
+# The hub's own machine runs a LIVE dsh web; its operator installs the plugin there by hand.
+is_hub_host() {
+	local hub_host local_host
+	hub_host=${HUB_HTTP#*://}; hub_host=${hub_host%%[:/]*}; hub_host=${hub_host%%.*}
+	local_host=${FLEET_LOCAL_HOSTNAME:-$(hostname -s 2>/dev/null || hostname)}
+	local_host=${local_host%%.*}
+	[ -n "$hub_host" ] && [ "$(printf '%s' "$hub_host" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$local_host" | tr '[:upper:]' '[:lower:]')" ]
+}
+
+dsh_web_running() {
+	pgrep -f 'bin\.js web|bin\.js --profile web|dsh web|dsh --profile web' >/dev/null 2>&1 && return 0
+	command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet dsh-web.service 2>/dev/null && return 0
+	return 1
+}
+
+# ---------- Cursor CLI (optional) ----------
+cursor_report() {
+	step "Cursor CLI (optional)"
+	local bin=''
+	bin=$(command -v cursor-agent 2>/dev/null || true)
+	if [ -z "$bin" ] && [ -x "$HOME/.local/bin/cursor-agent" ]; then bin=$HOME/.local/bin/cursor-agent; fi
+	if [ -z "$bin" ]; then bin=$(command -v agent 2>/dev/null || true); fi
+	if [ -z "$bin" ]; then
+		info "cursor-agent: not installed (optional: lets the fleet UI run local Cursor CLI chats here)"
+		hint "install:  curl https://cursor.com/install -fsS | bash   then:  cursor-agent login"
+		return 0
+	fi
+	local st='' ver='' to=''
+	if command -v timeout >/dev/null 2>&1; then to='timeout 20'; fi
+	ver=$($to "$bin" --version 2>/dev/null </dev/null | head -n1 || true)
+	st=$($to "$bin" status 2>&1 </dev/null || true)
+	ok "cursor-agent: installed ($bin${ver:+, $ver})"
+	# Only a yes/no: the status line carries the account e-mail.
+	if printf '%s' "$st" | grep -qi 'logged in as'; then
+		ok "cursor-agent logged in: yes"
+	else
+		warn "cursor-agent logged in: no   (run: cursor-agent login)"
+	fi
+}
+
+# ---------- verify ----------
+verify_connected() {
+	local url="$HUB_HTTP/install/$CODE/status" deadline body mid
+	step "Waiting for this machine to connect to the hub (up to 120 s)"
+	deadline=$(( $(date +%s) + 120 ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		body=$(curl -fsS --connect-timeout 10 --max-time 15 "$url" 2>/dev/null || true)
+		if printf '%s' "$body" | grep -Eq '"connected"[[:space:]]*:[[:space:]]*true'; then
+			[ -t 1 ] && echo
+			mid=$(printf '%s' "$body" | sed -n 's/.*"machineId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+			ok "connected to the hub${mid:+ as machine $mid}"
+			printf '\n%sDone.%s This machine now appears online in the fleet UI at %s\n' "$C_GRN$C_BLD" "$C_OFF" "$HUB_HTTP/"
+			return 0
+		fi
+		[ -t 1 ] && printf '.'
+		sleep 3
+	done
+	[ -t 1 ] && echo
+	err "the hub has not seen this machine yet"
+	info "Check $LOG  (the agent writes 'starting', 'connected to hub as …', or the failure)."
+	info "No log file at all means the plugin did not load: was the host fully restarted?"
+	info "Connectivity:  tailscale ping $(h=${HUB_HTTP#*://}; printf '%s' "${h%%[.:/]*}")   and   curl -I $HUB_HTTP/"
+	info "The hub's machine page shows 'offline' until the agent connects; re-run this script to retry."
+	return 4
+}
+
+# ---------- uninstall ----------
+do_uninstall() {
+	pick_profile
+	step "Uninstalling $PKG from DSH profile '$PROFILE' (DSH_HOME=$DSH_HOME)"
+	local manifest="$DSH_HOME/profiles/$PROFILE/package.json" dsh rc=0
+	if [ -f "$manifest" ] && grep -q "\"$PKG\"" "$manifest" && is_hub_host && [ -z "${FLEET_ALLOW_HUB_HOST:-}" ]; then
+		rc=3
+		warn "this looks like the hub's own machine (live dsh web): the plugin is NOT removed automatically."
+		info "Operator: dsh plugin --profile $PROFILE remove $PKG, then restart dsh web from outside its process tree."
+	elif [ -f "$manifest" ] && grep -q "\"$PKG\"" "$manifest"; then
+		if [ "$PROFILE" = desktop ]; then wait_desktop_quit; fi
+		if dsh=$(find_dsh "$PROFILE"); then
+			run_dsh_plugin "$dsh" "$PROFILE" remove "$PKG" || { rc=1; err "dsh plugin remove failed"; }
+			[ $rc = 0 ] && ok "plugin removed from profile '$PROFILE'"
+		else
+			rc=3
+			warn "dsh command not found; remove the plugin manually:  dsh plugin --profile $PROFILE remove $PKG"
+			dsh_cli_hint "$PROFILE"
+		fi
+	else
+		info "$PKG is not listed in profile '$PROFILE'; nothing to remove there"
+	fi
+	if [ -f "$CFG" ]; then rm -f "$CFG"; ok "deleted $CFG"; fi
+	if [ -d "$FLEET_DIR" ]; then rm -rf "$FLEET_DIR"; ok "deleted $FLEET_DIR"; fi
+	info "Kept $LOG (delete it if you like)."
+	if [ "$PROFILE" = desktop ]; then info "You can reopen DSH Desktop now."; else info "Restart dsh web to unload the agent."; fi
+	info "Also delete the machine on the hub (machine page → Delete) to revoke its token."
+	return $rc
+}
+
+# ---------- install ----------
+do_install() {
+	case $HUB_HTTP in http://*|https://*) ;; *) die 1 "this script was not served by a DSH Fleet hub (placeholders not filled in)" ;; esac
+	case $CODE in ''|*[!A-Za-z0-9_-]*) die 1 "invalid enroll code in script" ;; esac
+	command -v curl >/dev/null 2>&1 || die 1 "curl is required (install it with your package manager)"
+
+	pick_profile
+	printf '\n%sDSH Fleet agent installer%s  →  %s\n' "$C_BLD" "$C_OFF" "$HUB_HTTP"
+	info "machine label: $LABEL"
+	info "DSH_HOME:      $DSH_HOME"
+	info "profile:       $PROFILE"
+	info "hub link:      $HUB_WS/agent"
+
+	local install_plugin=1
+	if is_hub_host && [ -z "${FLEET_ALLOW_HUB_HOST:-}" ]; then
+		warn "this looks like the hub's own machine; its dsh web is live, so the plugin is NOT installed automatically."
+		info "Config and tarball are staged; the hub operator adds the plugin by hand (see install/README.md)."
+		install_plugin=0
+	fi
+
+	if [ $install_plugin = 1 ] && [ "$PROFILE" = desktop ] && [ ! -f "$DSH_HOME/profiles/desktop/package.json" ]; then
+		die 3 "the DSH Desktop profile is not initialized ($DSH_HOME/profiles/desktop). Install DSH Desktop, open it once, fully quit it, then re-run."
+	fi
+
+	local dsh=''
+	if [ $install_plugin = 1 ]; then
+		if ! dsh=$(find_dsh "$PROFILE"); then
+			err "the 'dsh' command was not found"
+			dsh_cli_hint "$PROFILE"
+			exit 3
+		fi
+		ok "dsh command: $dsh"
+		if [ "$PROFILE" = web ] && dsh_web_running; then
+			warn "a dsh web host is running on this machine."
+			info "Installing changes the live profile's dependencies; restart dsh web afterwards."
+			confirm "Continue and install into the web profile now?" || die 3 "aborted; re-run with --yes (or FLEET_YES=1) to proceed"
+		fi
+	fi
+
+	umask 077
+	mkdir -p "$DSH_HOME" "$FLEET_DIR"
+	chmod 700 "$FLEET_DIR" 2>/dev/null || true
+
+	step "Fetching machine credentials"
+	local tmp_cfg
+	tmp_cfg=$(mktemp "$DSH_HOME/.fleet-agent.json.XXXXXX")
+	if ! http_get "$HUB_HTTP/install/$CODE/config.json" "$tmp_cfg"; then
+		rm -f "$tmp_cfg"
+		die 1 "could not download config.json (enroll code expired or already used? issue a new one on the hub's machine page)"
+	fi
+	if ! grep -q '"token"' "$tmp_cfg" || ! grep -q '"hubUrl"' "$tmp_cfg"; then
+		rm -f "$tmp_cfg"; die 1 "the hub returned an unexpected config.json"
+	fi
+	chmod 600 "$tmp_cfg"
+	mv -f "$tmp_cfg" "$CFG"
+	chmod 600 "$CFG"
+	ok "wrote $CFG (mode 600; token not shown)"
+
+	step "Downloading the agent package"
+	local tmp_tgz
+	tmp_tgz=$(mktemp "$FLEET_DIR/.agent.tgz.XXXXXX")
+	http_get "$HUB_HTTP/install/$CODE/agent.tgz" "$tmp_tgz" || { rm -f "$tmp_tgz"; die 1 "could not download agent.tgz"; }
+	if ! gzip -t "$tmp_tgz" 2>/dev/null; then rm -f "$tmp_tgz"; die 1 "agent.tgz is not a valid gzip archive"; fi
+	chmod 644 "$tmp_tgz"
+	mv -f "$tmp_tgz" "$TGZ"
+	ok "saved $TGZ"
+	# Keep a copy of this script for a later --uninstall (which needs no hub access).
+	if http_get "$HUB_HTTP/install/$CODE/install.sh" "$FLEET_DIR/install.sh.tmp" 2>/dev/null; then
+		mv -f "$FLEET_DIR/install.sh.tmp" "$FLEET_DIR/install.sh"; chmod 700 "$FLEET_DIR/install.sh"
+	else
+		rm -f "$FLEET_DIR/install.sh.tmp"
+	fi
+
+	if [ $install_plugin = 0 ]; then
+		cursor_report
+		step "Operator step on the hub machine"
+		info "Pick one, then restart dsh web from OUTSIDE its own process tree:"
+		info "  dsh plugin --profile web add \"file:$TGZ\""
+		info "  or a profile cordis.patch.yml insert row:  - id: dsh-fleet-agent / name: <abs path to agent/index.mjs>"
+		return 0
+	fi
+
+	if [ "$PROFILE" = desktop ]; then wait_desktop_quit; fi
+
+	step "Installing $PKG into DSH profile '$PROFILE'"
+	# pnpm caches a file: tarball by path+integrity; drop a stale copy so an upgrade really lands.
+	inst_pj="$DSH_HOME/profiles/$PROFILE/node_modules/$PKG/package.json"
+	new_ver=$(tar xzOf "$TGZ" package/package.json 2>/dev/null | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1)
+	old_ver=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$inst_pj" 2>/dev/null | head -1)
+	if [ -n "$old_ver" ] && [ "$old_ver" != "$new_ver" ]; then
+		info "upgrading agent $old_ver -> $new_ver"
+		run_dsh_plugin "$dsh" "$PROFILE" remove "$PKG" || warn "remove of the old agent failed; trying add anyway"
+	fi
+	run_dsh_plugin "$dsh" "$PROFILE" add "file:$TGZ" || die 1 "dsh plugin add failed; the agent is not installed (config and tarball are staged, re-run after fixing)"
+	got_ver=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$inst_pj" 2>/dev/null | head -1)
+	if [ -n "$new_ver" ] && [ -n "$got_ver" ] && [ "$got_ver" != "$new_ver" ]; then
+		warn "installed agent is $got_ver but the hub ships $new_ver"
+	elif [ -n "$got_ver" ]; then ok "agent version $got_ver"; fi
+	if grep -q "\"$PKG\"" "$DSH_HOME/profiles/$PROFILE/package.json" 2>/dev/null; then
+		ok "plugin installed (listed in profiles/$PROFILE/package.json)"
+	else
+		warn "dsh reported success but $PKG is not listed in profiles/$PROFILE/package.json"
+	fi
+
+	cursor_report
+
+	if [ "$PROFILE" = desktop ]; then
+		step "Reopen DSH Desktop now"
+		info "The agent starts with the app and dials $HUB_WS/agent."
+	else
+		step "Restart dsh web to load the agent"
+		info "e.g.  systemctl --user restart dsh-web   (or stop it and run: dsh web)"
+	fi
+
+	if [ $VERIFY = 0 ]; then info "Skipping the connection check (--no-verify)."; return 0; fi
+	if have_tty; then
+		local what='restarting dsh web'
+		[ "$PROFILE" = desktop ] && what='reopening DSH Desktop'
+		printf '%s    Press Enter after %s (Ctrl-C skips the check)… %s' "$C_BLD" "$what" "$C_OFF"
+		read_tty
+	fi
+	verify_connected
+}
+
+if [ "$MODE" = uninstall ]; then do_uninstall; else do_install; fi

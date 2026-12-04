@@ -1,0 +1,5 @@
+# Mounts the fleet agent. Its hub URL and token come from $DSH_HOME/fleet-agent.json,
+# which the hub's per-machine install script writes.
+- insert:
+    - id: dsh-fleet-agent
+      name: dsh-fleet-agent

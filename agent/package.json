@@ -1,0 +1,27 @@
+{
+  "name": "dsh-fleet-agent",
+  "version": "0.9.7",
+  "description": "Connect a DSH host (web or Desktop) to a DSH Fleet control-plane hub over the tailnet; also bridges the local Cursor CLI",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "runtime.mjs",
+    "cursor.mjs",
+    "cordis.patch.yml"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaibi-dev/dsh-fleet.git",
+    "directory": "agent"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

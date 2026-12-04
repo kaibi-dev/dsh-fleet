@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  hub:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: zig build test
+      - run: zig build --release=safe
+
+  js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Agent syntax
+        run: node --check agent/index.mjs && node --check agent/runtime.mjs && node --check agent/cursor.mjs
+      - name: UI syntax
+        run: for f in ui/app.js ui/components/*.js ui/lib/*.js; do node --check "$f"; done
+      - name: UI tests
+        run: node ui/lib/transcript.test.mjs && node ui/lib/cursor.test.mjs

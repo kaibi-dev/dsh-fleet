@@ -1,0 +1,421 @@
+# DSH Fleet agent installer for Windows (Windows PowerShell 5.1+ or PowerShell 7+). No admin rights needed.
+#
+# Served by the DSH Fleet hub at GET /install/<code>/install.ps1 with these values filled in:
+#   hub (https)   __HUB_HTTP__
+#   hub (wss)     __HUB_WS__
+#   enroll code   __CODE__
+#   label         __LABEL__
+#
+# Usage (PowerShell):
+#   irm __HUB_HTTP__/install/__CODE__/install.ps1 | iex
+#   & ([scriptblock]::Create((irm __HUB_HTTP__/install/__CODE__/install.ps1))) -Uninstall
+#   & "$env:USERPROFILE\.dsh\fleet\install.ps1" -Uninstall      (saved copy; works after the code expires)
+#
+# Parameters:  -Profile desktop|web (alias of -FleetProfile)   -Uninstall   -NoVerify   -Yes
+# Env:         DSH_HOME (default %USERPROFILE%\.dsh), FLEET_PROFILE (desktop|web), FLEET_YES=1
+#
+# Exit codes: 0 ok, 1 error, 2 usage, 3 user action needed, 4 installed but not verified.
+# When run through "irm | iex" the script never calls exit (that would close your window);
+# the code is left in $LASTEXITCODE instead.
+param(
+	[Alias('Profile')][string]$FleetProfile = '',
+	[switch]$Uninstall,
+	[switch]$NoVerify,
+	[switch]$Yes
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar is very slow on 5.1
+
+$script:HubHttp = '__HUB_HTTP__'
+$script:HubWs = '__HUB_WS__'
+$script:Code = '__CODE__'
+$script:Label = '__LABEL__'
+$script:AgentVersion = '__AGENT_VERSION__'
+$script:Pkg = 'dsh-fleet-agent'
+
+# ---------- output ----------
+function Write-Step([string]$m) { Write-Host ''; Write-Host '==> ' -ForegroundColor Blue -NoNewline; Write-Host $m -ForegroundColor White }
+function Write-Info([string]$m) { Write-Host "    $m" }
+function Write-Ok([string]$m) { Write-Host '  OK ' -ForegroundColor Green -NoNewline; Write-Host $m }
+function Write-Warn2([string]$m) { Write-Host '  !  ' -ForegroundColor Yellow -NoNewline; Write-Host $m -ForegroundColor Yellow }
+function Write-Err([string]$m) { Write-Host "  X  $m" -ForegroundColor Red }
+function Write-Hint([string]$m) { Write-Host "    $m" -ForegroundColor DarkGray }
+
+# Abort with an exit code without killing an interactive host (see Invoke-Main's catch).
+$script:FleetExit = 0
+function Stop-Fleet([int]$code, [string]$m) {
+	if ($m) { Write-Err $m }
+	$script:FleetExit = $code
+	throw 'dsh-fleet-abort'
+}
+
+function Test-Interactive {
+	if (-not [Environment]::UserInteractive) { return $false }
+	foreach ($a in [Environment]::GetCommandLineArgs()) { if ($a -match '^-noni') { return $false } }
+	try { if ([Console]::IsInputRedirected) { return $false } } catch { }
+	return $true
+}
+
+function Read-Enter([string]$prompt) {
+	Write-Host "    $prompt " -ForegroundColor White -NoNewline
+	$null = Read-Host
+}
+
+function Confirm-Fleet([string]$q) {
+	if ($script:AssumeYes) { return $true }
+	if (-not (Test-Interactive)) { return $false }
+	$a = Read-Host "    $q [y/N]"
+	return ($a -match '^(y|yes)$')
+}
+
+# ---------- http ----------
+function Enable-Tls12 {
+	# Windows PowerShell 5.1 on older .NET defaults to TLS 1.0; the hub (tailscale serve) needs 1.2+.
+	try {
+		$p = [Net.ServicePointManager]::SecurityProtocol
+		if (($p -band [Net.SecurityProtocolType]::Tls12) -eq 0) { [Net.ServicePointManager]::SecurityProtocol = $p -bor [Net.SecurityProtocolType]::Tls12 }
+	} catch { }
+}
+
+function Get-HubBytes([string]$url, [int]$timeoutSec = 120) {
+	$r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec $timeoutSec
+	# The raw body bytes, never 5.1's charset guess (the hub serves UTF-8 JSON).
+	return , ($r.RawContentStream.ToArray())
+}
+
+function Save-HubFile([string]$url, [string]$path) {
+	$tmp = "$path.download"
+	try {
+		Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $tmp -TimeoutSec 300
+		Move-Item -LiteralPath $tmp -Destination $path -Force
+	} finally {
+		if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+	}
+}
+
+# ---------- environment ----------
+function Get-DshHome {
+	$h = $env:DSH_HOME
+	if (-not $h) { $h = Join-Path $env:USERPROFILE '.dsh' }
+	return $h.TrimEnd('\', '/')
+}
+
+function Select-FleetProfile([string]$dshHome) {
+	if ($script:ProfileName) { return }
+	if (Test-Path -LiteralPath (Join-Path $dshHome 'profiles\desktop\package.json')) { $script:ProfileName = 'desktop' }
+	elseif (Test-Path -LiteralPath (Join-Path $dshHome 'profiles\web')) { $script:ProfileName = 'web' }
+	else { $script:ProfileName = 'desktop' }
+}
+
+function Get-DesktopProcess {
+	@(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+			$_.ProcessName -match '^(DeepSeek Harness|DeepSeekHarness|dsh-desktop)' -or
+			($_.Path -and $_.Path -like '*\DeepSeek Harness\*')
+		})
+}
+
+function Wait-DesktopQuit {
+	if ((Get-DesktopProcess).Count -eq 0) { return }
+	Write-Warn2 'DSH Desktop is running. It must be FULLY quit before its plugins can change.'
+	Write-Info 'Quit it from the tray icon (right-click -> Quit); closing the window is not enough.'
+	if (-not (Test-Interactive)) { Stop-Fleet 3 'no console to wait on: fully quit DSH Desktop, then re-run this command' }
+	while ((Get-DesktopProcess).Count -gt 0) {
+		Read-Enter 'Press Enter once DSH Desktop is quit (Ctrl-C to abort)...'
+		$left = Get-DesktopProcess
+		if ($left.Count -gt 0) {
+			Write-Warn2 ('still running: ' + (($left | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ', '))
+			Write-Hint 'a stale background host may linger; end "DeepSeek Harness" tasks in Task Manager'
+		}
+	}
+	Write-Ok 'DSH Desktop is not running'
+}
+
+# Candidate dsh commands, best first. The Desktop-bundled command (what "Manage dsh Command..."
+# puts on the user PATH) is the one that may manage the "desktop" profile; an npm-installed
+# CLI refuses that profile.
+function Find-Dsh([string]$prof) {
+	$cands = New-Object System.Collections.Generic.List[string]
+	if ($prof -eq 'desktop') {
+		foreach ($root in @("$env:LOCALAPPDATA\Programs\DeepSeek Harness", "$env:ProgramFiles\DeepSeek Harness")) {
+			$cands.Add((Join-Path $root 'resources\runtime\cli\bin\dsh.cmd'))
+		}
+	}
+	foreach ($c in @(Get-Command dsh -All -ErrorAction SilentlyContinue)) {
+		if ($c.CommandType -eq 'Application' -or $c.CommandType -eq 'ExternalScript') { $cands.Add($c.Source) }
+	}
+	foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+	return $null
+}
+
+function Write-DshHint([string]$prof) {
+	if ($prof -eq 'desktop') {
+		Write-Info "The 'dsh' command is installed by DSH Desktop itself:"
+		Write-Info '  open DSH Desktop -> application menu -> "Manage dsh Command..." -> Install'
+		Write-Info '  (it adds dsh to your user PATH), then FULLY quit Desktop, open a NEW PowerShell window, re-run.'
+	} else {
+		Write-Info 'Install the DSH CLI (Node.js 24+):  npm install -g @deepseek-ai/dsh pnpm'
+	}
+}
+
+function Invoke-DshPlugin([string]$dsh, [string]$prof, [string[]]$pnpmArgs) {
+	Write-Hint ("> dsh plugin --profile $prof " + ($pnpmArgs -join ' '))
+	$old = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'   # native stderr must not become a terminating error on 5.1
+	try {
+		$out = @(& $dsh plugin --profile $prof @pnpmArgs 2>&1 | ForEach-Object { "$_" })
+		$rc = $LASTEXITCODE
+	} finally { $ErrorActionPreference = $old }
+	foreach ($l in $out) { Write-Host "    | $l" -ForegroundColor DarkGray }
+	if ($rc -ne 0) {
+		$all = $out -join "`n"
+		if ($all -match 'managed exclusively by the Electron') { Write-Err "this dsh ($dsh) is the npm CLI, which cannot manage the Desktop profile"; Write-DshHint 'desktop' }
+		elseif ($all -match 'pnpm.*not found|pnpm was not found') { Write-Err 'dsh needs pnpm on PATH:  npm install -g pnpm   (or: corepack enable pnpm)' }
+		elseif ($all -match 'Open DeepSeek Harness Desktop once') { Write-Err 'the desktop profile is not initialized: open DSH Desktop once, fully quit it, re-run' }
+		elseif ($all -match 'incompatible') { Write-Err 'DSH refused the plugin as incompatible with this DSH version (see the allow-version hint above)' }
+	}
+	return $rc
+}
+
+# Write a secret file readable only by the current user (no inherited ACEs).
+function Write-PrivateFile([string]$path, [byte[]]$bytes) {
+	$tmp = "$path.tmp"
+	if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+	[IO.File]::WriteAllBytes($tmp, [byte[]]@())
+	try { $who = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { $who = "$env:USERNAME" }
+	$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+	try { $null = & icacls.exe $tmp /inheritance:r /grant:r "$($who):(F)" 2>&1; $rc = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+	if ($rc -ne 0) { Remove-Item -LiteralPath $tmp -Force; Stop-Fleet 1 "icacls could not restrict $tmp (exit $rc); nothing was written" }
+	[IO.File]::WriteAllBytes($tmp, $bytes)
+	if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+	Move-Item -LiteralPath $tmp -Destination $path   # a same-volume move keeps the explicit ACL
+}
+
+function Test-DshWebRunning {
+	try {
+		$p = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -match 'dsh.*\bweb\b|--profile web' })
+		return $p.Count -gt 0
+	} catch { return $false }
+}
+
+# ---------- Cursor CLI (optional) ----------
+function Find-CursorAgent {
+	foreach ($n in @('cursor-agent', 'agent')) {
+		foreach ($c in @(Get-Command $n -All -ErrorAction SilentlyContinue)) {
+			if ($c.CommandType -eq 'Application' -or $c.CommandType -eq 'ExternalScript') { return $c.Source }
+		}
+	}
+	$dir = Join-Path $env:LOCALAPPDATA 'cursor-agent'
+	if (Test-Path -LiteralPath $dir) {
+		foreach ($n in @('cursor-agent.cmd', 'cursor-agent.exe', 'agent.cmd', 'agent.exe', 'cursor-agent.ps1', 'agent.ps1')) {
+			$hit = Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter $n -File -ErrorAction SilentlyContinue | Select-Object -First 1
+			if ($hit) { return $hit.FullName }
+		}
+	}
+	return $null
+}
+
+function Invoke-WithTimeout([string]$exe, [string]$arguments, [int]$ms = 20000) {
+	$psi = New-Object System.Diagnostics.ProcessStartInfo
+	if ($exe -match '\.(cmd|bat)$') { $psi.FileName = $env:ComSpec; $psi.Arguments = "/d /c `"`"$exe`" $arguments`"" }
+	elseif ($exe -match '\.ps1$') { $psi.FileName = 'powershell.exe'; $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$exe`" $arguments" }
+	else { $psi.FileName = $exe; $psi.Arguments = $arguments }
+	$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+	try {
+		$proc = [Diagnostics.Process]::Start($psi)
+		$o = $proc.StandardOutput.ReadToEndAsync(); $e = $proc.StandardError.ReadToEndAsync()
+		if (-not $proc.WaitForExit($ms)) { try { $proc.Kill() } catch { }; return '' }
+		return ($o.Result + "`n" + $e.Result)
+	} catch { return '' }
+}
+
+function Show-CursorStatus {
+	Write-Step 'Cursor CLI (optional)'
+	$bin = Find-CursorAgent
+	if (-not $bin) {
+		Write-Info 'cursor-agent: not installed (optional: lets the fleet UI run local Cursor CLI chats here)'
+		Write-Hint "install:  irm 'https://cursor.com/install?win32=true' | iex    then:  cursor-agent login"
+		return
+	}
+	$ver = ((Invoke-WithTimeout $bin '--version') -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+	if ($ver) { Write-Ok "cursor-agent: installed ($bin, $($ver.Trim()))" } else { Write-Ok "cursor-agent: installed ($bin)" }
+	# Only a yes/no: the status line carries the account e-mail.
+	if ((Invoke-WithTimeout $bin 'status') -match 'logged in as') { Write-Ok 'cursor-agent logged in: yes' }
+	else { Write-Warn2 'cursor-agent logged in: no   (run: cursor-agent login)' }
+}
+
+# ---------- verify ----------
+function Wait-Connected([string]$logPath) {
+	$url = "$($script:HubHttp)/install/$($script:Code)/status"
+	Write-Step 'Waiting for this machine to connect to the hub (up to 120 s)'
+	$deadline = (Get-Date).AddSeconds(120)
+	while ((Get-Date) -lt $deadline) {
+		try {
+			$s = [Text.Encoding]::UTF8.GetString((Get-HubBytes $url 15)) | ConvertFrom-Json
+			if ($s.connected -eq $true) {
+				Write-Host ''
+				if ($s.machineId) { Write-Ok "connected to the hub as machine $($s.machineId)" } else { Write-Ok 'connected to the hub' }
+				Write-Host ''
+				Write-Host "Done. This machine now appears online in the fleet UI at $($script:HubHttp)/" -ForegroundColor Green
+				return 0
+			}
+		} catch { }
+		Write-Host '.' -NoNewline
+		Start-Sleep -Seconds 3
+	}
+	Write-Host ''
+	Write-Err 'the hub has not seen this machine yet'
+	Write-Info "Check $logPath  (the agent writes 'starting', 'connected to hub as ...', or the failure)."
+	Write-Info 'No log file at all means the plugin did not load: was DSH fully restarted?'
+	$hubHost = ($script:HubHttp -replace '^https?://', '') -replace '[.:/].*$', ''
+	Write-Info "Connectivity:  tailscale ping $hubHost   and   Invoke-WebRequest -UseBasicParsing $($script:HubHttp)/ -Method Head"
+	Write-Info "The hub's machine page shows 'offline' until the agent connects; re-run this script to retry."
+	return 4
+}
+
+# ---------- uninstall ----------
+function Invoke-Uninstall([string]$dshHome) {
+	Select-FleetProfile $dshHome
+	$prof = $script:ProfileName
+	$fleetDir = Join-Path $dshHome 'fleet'
+	$cfg = Join-Path $dshHome 'fleet-agent.json'
+	Write-Step "Uninstalling $($script:Pkg) from DSH profile '$prof' (DSH_HOME=$dshHome)"
+	$rc = 0
+	$manifest = Join-Path $dshHome "profiles\$prof\package.json"
+	if ((Test-Path -LiteralPath $manifest) -and ((Get-Content -LiteralPath $manifest -Raw) -match ('"' + [regex]::Escape($script:Pkg) + '"'))) {
+		if ($prof -eq 'desktop') { Wait-DesktopQuit }
+		$dsh = Find-Dsh $prof
+		if ($dsh) {
+			if ((Invoke-DshPlugin $dsh $prof @('remove', $script:Pkg)) -eq 0) { Write-Ok "plugin removed from profile '$prof'" }
+			else { $rc = 1; Write-Err 'dsh plugin remove failed' }
+		} else {
+			$rc = 3
+			Write-Warn2 "dsh command not found; remove the plugin manually:  dsh plugin --profile $prof remove $($script:Pkg)"
+			Write-DshHint $prof
+		}
+	} else {
+		Write-Info "$($script:Pkg) is not listed in profile '$prof'; nothing to remove there"
+	}
+	if (Test-Path -LiteralPath $cfg) { Remove-Item -LiteralPath $cfg -Force; Write-Ok "deleted $cfg" }
+	if (Test-Path -LiteralPath $fleetDir) {
+		# Keep a running saved copy of this script out of the way of the delete.
+		Remove-Item -LiteralPath $fleetDir -Recurse -Force -ErrorAction SilentlyContinue
+		Write-Ok "deleted $fleetDir"
+	}
+	Write-Info "Kept $(Join-Path $dshHome 'fleet-agent.log') (delete it if you like)."
+	if ($prof -eq 'desktop') { Write-Info 'You can reopen DSH Desktop now.' } else { Write-Info 'Restart dsh web to unload the agent.' }
+	Write-Info 'Also delete the machine on the hub (machine page -> Delete) to revoke its token.'
+	return $rc
+}
+
+# ---------- install ----------
+function Invoke-Install([string]$dshHome) {
+	if ($script:HubHttp -notmatch '^https?://') { Stop-Fleet 1 'this script was not served by a DSH Fleet hub (placeholders not filled in)' }
+	if ($script:Code -notmatch '^[A-Za-z0-9_-]+$') { Stop-Fleet 1 'invalid enroll code in script' }
+	Enable-Tls12
+
+	Select-FleetProfile $dshHome
+	$prof = $script:ProfileName
+	$fleetDir = Join-Path $dshHome 'fleet'
+	$cfg = Join-Path $dshHome 'fleet-agent.json'
+	$tgz = Join-Path $fleetDir "$($script:Pkg).tgz"
+	$logPath = Join-Path $dshHome 'fleet-agent.log'
+
+	Write-Host ''
+	Write-Host 'DSH Fleet agent installer' -ForegroundColor White -NoNewline; Write-Host "  ->  $($script:HubHttp)"
+	Write-Info "machine label: $($script:Label)"
+	Write-Info "DSH_HOME:      $dshHome"
+	Write-Info "profile:       $prof"
+	Write-Info "hub link:      $($script:HubWs)/agent"
+
+	if ($prof -eq 'desktop' -and -not (Test-Path -LiteralPath (Join-Path $dshHome 'profiles\desktop\package.json'))) {
+		Stop-Fleet 3 "the DSH Desktop profile is not initialized ($dshHome\profiles\desktop). Install DSH Desktop, open it once, fully quit it, then re-run."
+	}
+	$dsh = Find-Dsh $prof
+	if (-not $dsh) { Write-Err "the 'dsh' command was not found"; Write-DshHint $prof; Stop-Fleet 3 '' }
+	Write-Ok "dsh command: $dsh"
+	if ($prof -eq 'web' -and (Test-DshWebRunning)) {
+		Write-Warn2 'a dsh web host is running on this machine.'
+		Write-Info "Installing changes the live profile's dependencies; restart dsh web afterwards."
+		if (-not (Confirm-Fleet 'Continue and install into the web profile now?')) { Stop-Fleet 3 'aborted; re-run with -Yes (or $env:FLEET_YES=1) to proceed' }
+	}
+
+	$null = New-Item -ItemType Directory -Force -Path $dshHome, $fleetDir
+
+	Write-Step 'Fetching machine credentials'
+	try { $bytes = Get-HubBytes "$($script:HubHttp)/install/$($script:Code)/config.json" }
+	catch { Stop-Fleet 1 "could not download config.json (enroll code expired or already used? issue a new one on the hub's machine page): $($_.Exception.Message)" }
+	try { $j = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json } catch { $j = $null }
+	if (-not $j -or -not $j.token -or -not $j.hubUrl) { Stop-Fleet 1 'the hub returned an unexpected config.json' }
+	Write-PrivateFile $cfg $bytes
+	Write-Ok "wrote $cfg (current user only; token not shown)"
+
+	Write-Step 'Downloading the agent package'
+	try { Save-HubFile "$($script:HubHttp)/install/$($script:Code)/agent.tgz" $tgz }
+	catch { Stop-Fleet 1 "could not download agent.tgz: $($_.Exception.Message)" }
+	$head = New-Object byte[] 2
+	$fs = [IO.File]::OpenRead($tgz); try { $null = $fs.Read($head, 0, 2) } finally { $fs.Dispose() }
+	if ($head[0] -ne 0x1f -or $head[1] -ne 0x8b) { Remove-Item -LiteralPath $tgz -Force; Stop-Fleet 1 'agent.tgz is not a gzip archive' }
+	Write-Ok "saved $tgz"
+	# Keep a copy of this script for a later -Uninstall (which needs no hub access).
+	try { Save-HubFile "$($script:HubHttp)/install/$($script:Code)/install.ps1" (Join-Path $fleetDir 'install.ps1') } catch { }
+
+	if ($prof -eq 'desktop') { Wait-DesktopQuit }
+
+	Write-Step "Installing $($script:Pkg) into DSH profile '$prof'"
+	$spec = 'file:' + ($tgz -replace '\\', '/')
+	# An older installed agent is removed first so the upgrade really lands (pnpm caches file: tarballs).
+	$instPj = Join-Path $dshHome "profiles\$prof\node_modules\$($script:Pkg)\package.json"
+	$oldVer = $null
+	if (Test-Path -LiteralPath $instPj) { try { $oldVer = (Get-Content -LiteralPath $instPj -Raw | ConvertFrom-Json).version } catch { } }
+	if ($oldVer -and $oldVer -ne $script:AgentVersion) {
+		Write-Info "upgrading agent $oldVer -> $($script:AgentVersion)"
+		$null = Invoke-DshPlugin $dsh $prof @('remove', $script:Pkg)
+	}
+	if ((Invoke-DshPlugin $dsh $prof @('add', $spec)) -ne 0) {
+		Stop-Fleet 1 'dsh plugin add failed; the agent is not installed (config and tarball are staged, re-run after fixing)'
+	}
+	$manifest = Join-Path $dshHome "profiles\$prof\package.json"
+	if ((Test-Path -LiteralPath $manifest) -and ((Get-Content -LiteralPath $manifest -Raw) -match ('"' + [regex]::Escape($script:Pkg) + '"'))) {
+		Write-Ok "plugin installed (listed in profiles\$prof\package.json)"
+	} else { Write-Warn2 "dsh reported success but $($script:Pkg) is not listed in $manifest" }
+
+	Show-CursorStatus
+
+	if ($prof -eq 'desktop') {
+		Write-Step 'Reopen DSH Desktop now'
+		Write-Info "The agent starts with the app and dials $($script:HubWs)/agent."
+		$what = 'reopening DSH Desktop'
+	} else {
+		Write-Step 'Restart dsh web to load the agent'
+		Write-Info 'Stop the running "dsh web" and start it again.'
+		$what = 'restarting dsh web'
+	}
+	if ($script:NoVerifyFlag) { Write-Info 'Skipping the connection check (-NoVerify).'; return 0 }
+	if (Test-Interactive) { Read-Enter "Press Enter after $what (Ctrl-C skips the check)..." }
+	return (Wait-Connected $logPath)
+}
+
+function Invoke-Main {
+	$script:ProfileName = $FleetProfile
+	if (-not $script:ProfileName -and $env:FLEET_PROFILE) { $script:ProfileName = $env:FLEET_PROFILE }
+	if ($script:ProfileName -and $script:ProfileName -notin @('desktop', 'web')) {
+		Write-Err "FLEET_PROFILE/-Profile must be 'desktop' or 'web' (got '$($script:ProfileName)')"; return 2
+	}
+	$script:AssumeYes = [bool]$Yes -or ($env:FLEET_YES -match '^(1|true|yes)$')
+	$script:NoVerifyFlag = [bool]$NoVerify
+	$dshHome = Get-DshHome
+	try {
+		if ($Uninstall) { return (Invoke-Uninstall $dshHome) }
+		return (Invoke-Install $dshHome)
+	} catch {
+		if ("$_" -eq 'dsh-fleet-abort') { return $script:FleetExit }
+		Write-Err "unexpected error: $($_.Exception.Message)"
+		return 1
+	}
+}
+
+$fleetCode = Invoke-Main
+if ($fleetCode -isnot [int]) { $fleetCode = @($fleetCode)[-1] }
+$global:LASTEXITCODE = [int]$fleetCode
+if ($PSCommandPath -and $MyInvocation.InvocationName -ne '.') { exit $fleetCode }
