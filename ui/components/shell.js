@@ -254,6 +254,7 @@ function SessionRow({ s, status, active, pending }) {
 		<span class="srow-title">${sessionTitle(s)}</span>
 		<${AccessMark} s=${s} />
 		${s.childCount > 0 && html`<span class="srow-kids" title=${s.childCount + ' subagent sessions'}>+${s.childCount}</span>`}
+		${s.queue > 0 && html`<span class="srow-kids" title=${s.queue + ' queued / steering'}>Q${s.queue}</span>`}
 		${pending > 0 ? html`<${Badge} tone="warn">${pending}</${Badge}>` : html`<span class="srow-time">${compactAgo(s.updatedAt)}</span>`}
 	</a>`
 }

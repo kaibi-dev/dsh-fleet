@@ -12,7 +12,61 @@
 import { imageRefsOf } from './images.js'
 
 export function emptyTranscript() {
-	return { loaded: false, header: null, cursor: null, hasMore: false, projections: null, events: [], streams: {} }
+	return { loaded: false, header: null, cursor: null, hasMore: false, projections: null, inbox: null, inboxSeq: -1, events: [], streams: {} }
+}
+
+function normalizeInbox(v) {
+	if (!v || typeof v !== 'object') return null
+	if (!Array.isArray(v['next-turn']) && !Array.isArray(v['next-step'])) return null
+	return {
+		'next-turn': Array.isArray(v['next-turn']) ? v['next-turn'].slice() : [],
+		'next-step': Array.isArray(v['next-step']) ? v['next-step'].slice() : [],
+	}
+}
+
+export function applyInboxSplice(inbox, data) {
+	if (!data || typeof data !== 'object') return inbox
+	const target = data.target
+	if (target !== 'next-turn' && target !== 'next-step') return inbox
+	const base = inbox || { 'next-turn': [], 'next-step': [] }
+	const cur = base[target]
+	const start = Number.isSafeInteger(data.start) ? data.start : -1
+	const removedCount = data.removedCount == null ? 0 : data.removedCount
+	const inserted = Array.isArray(data.inserted) ? data.inserted : []
+	if (start < 0 || start > cur.length || !Number.isSafeInteger(removedCount) || removedCount < 0 || start + removedCount > cur.length) return base
+	const next = cur.slice()
+	next.splice(start, removedCount, ...inserted)
+	return target === 'next-turn'
+		? { 'next-turn': next, 'next-step': base['next-step'] }
+		: { 'next-turn': base['next-turn'], 'next-step': next }
+}
+
+/** Map a DSH 0.2.x `inbox` projection into user-visible queued/steering items. */
+export function queueItemsFromInbox(inbox) {
+	if (!inbox || typeof inbox !== 'object') return []
+	const out = []
+	for (const msg of Array.isArray(inbox['next-turn']) ? inbox['next-turn'] : []) {
+		if (!msg || typeof msg !== 'object' || !msg.id) continue
+		if (msg.source && msg.source.kind === 'plugin') continue
+		out.push({ id: msg.id, placement: 'queued', content: msg.content || [], ...(msg.source && msg.source.rpcId ? { rpcId: msg.source.rpcId } : {}) })
+	}
+	for (const msg of Array.isArray(inbox['next-step']) ? inbox['next-step'] : []) {
+		if (!msg || typeof msg !== 'object' || !msg.id) continue
+		if (!msg.source || msg.source.kind !== 'user') continue
+		out.push({ id: msg.id, placement: 'steering', content: msg.content || [], ...(msg.source.rpcId ? { rpcId: msg.source.rpcId } : {}) })
+	}
+	return out
+}
+
+/**
+ * Pending queue/steering items for a followed session.
+ * Prefers the follow stream's own folded DSH 0.2 `inbox` state when present,
+ * falling back to the hub's `control.queue` (DSH 0.1.x or before snapshot loads).
+ */
+export function effectiveQueue(fol, tr) {
+	if (tr && tr.inbox != null) return queueItemsFromInbox(tr.inbox)
+	if (fol && fol.control && Array.isArray(fol.control.queue)) return fol.control.queue
+	return []
 }
 
 const isReplace = (op) => !!op && typeof op === 'object' && op.op === 'replace' && Number.isFinite(op.startSeq) && Number.isFinite(op.endSeq)
@@ -47,7 +101,18 @@ const recordEvents = (records) => (Array.isArray(records) ? records : [])
 export function applyFrame(tr, frame) {
 	if (!frame || typeof frame !== 'object') return tr
 	switch (frame.type) {
-		case 'snapshot':
+		case 'snapshot': {
+			const events = addEvents([], recordEvents(frame.records))
+			let inbox = normalizeInbox(frame.projections && frame.projections.values && frame.projections.values.inbox)
+			let inboxSeq = (frame.projections && typeof frame.projections.asOfSeq === 'number')
+				? frame.projections.asOfSeq
+				: (typeof frame.cursor === 'number' ? frame.cursor : -1)
+			for (const ev of events) {
+				if (ev.type === 'agent/inbox/spliced' && ev.seq > inboxSeq) {
+					inbox = applyInboxSplice(inbox, ev.data)
+					inboxSeq = ev.seq
+				}
+			}
 			return {
 				...tr,
 				loaded: true,
@@ -55,12 +120,20 @@ export function applyFrame(tr, frame) {
 				cursor: frame.cursor ?? null,
 				hasMore: !!frame.hasMore,
 				projections: frame.projections ?? null,
-				events: addEvents([], recordEvents(frame.records)),
+				inbox,
+				inboxSeq,
+				events,
 				streams: {},
 			}
-		case 'event':
+		}
+		case 'event': {
 			if (!frame.event || typeof frame.event.seq !== 'number') return tr
-			return { ...tr, events: addEvents(tr.events, [frame.event]) }
+			const events = addEvents(tr.events, [frame.event])
+			if (frame.event.type === 'agent/inbox/spliced' && frame.event.seq > (tr.inboxSeq ?? -1)) {
+				return { ...tr, events, inbox: applyInboxSplice(tr.inbox, frame.event.data), inboxSeq: frame.event.seq }
+			}
+			return { ...tr, events }
+		}
 		case 'assistant-stream':
 			return applyStream(tr, frame.frame)
 		default:
@@ -218,15 +291,37 @@ export function toolResultBlocks(d) {
 export function buildItems(tr) {
 	const items = []
 	const tools = new Map()
+	const steerInbox = { 'next-turn': [], 'next-step': [] }
+	const claimedSteer = new Set()
 	let lastAssistantSeq = -1
 	for (const ev of tr.events) {
 		const d = ev.data && typeof ev.data === 'object' ? ev.data : {}
 		switch (ev.type) {
+			case 'agent/inbox/spliced': {
+				const target = d.target
+				if (target === 'next-turn' || target === 'next-step') {
+					const start = Number.isSafeInteger(d.start) ? d.start : -1
+					const removedCount = d.removedCount == null ? 0 : d.removedCount
+					const inserted = Array.isArray(d.inserted) ? d.inserted : []
+					const list = steerInbox[target]
+					if (start >= 0 && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= 1024) {
+						// Partial history windows can start with pre-existing items already in the inbox.
+						while (list.length < start + removedCount) list.unshift(null)
+						const removed = list.splice(start, removedCount, ...inserted)
+						for (const m of inserted) if (m && m.id) claimedSteer.delete(m.id)
+						if (target === 'next-step' && d.outcome !== 'canceled') {
+							for (const m of removed) if (m && m.id) claimedSteer.add(m.id)
+						}
+					}
+				}
+				break
+			}
 			case 'user/message': {
 				if (isHiddenUserMessage(d)) break
 				const { text, attachments, images } = contentParts(d.content)
 				if (!text.trim() && !attachments.length && !images.length) break
-				items.push({ kind: 'user', key: 'u:' + ev.seq, seq: ev.seq, time: ev.time ?? null, text, attachments, images, source: (d.source && d.source.kind) || null })
+				const steered = !!(d.id && claimedSteer.delete(d.id) && d.source && d.source.kind === 'user')
+				items.push({ kind: 'user', key: 'u:' + ev.seq, seq: ev.seq, time: ev.time ?? null, text, attachments, images, source: (d.source && d.source.kind) || null, steered })
 				break
 			}
 			case 'assistant/message': {

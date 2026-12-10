@@ -2,7 +2,7 @@
 import { html, useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback } from '../lib/html.js'
 import { useStore, openModal, confirmAsk, toast, patch, setUi } from '../lib/store.js'
 import { follow, unfollow, refollow, prependPage } from '../lib/live.js'
-import { buildItems, oldestSeq } from '../lib/transcript.js'
+import { buildItems, oldestSeq, effectiveQueue } from '../lib/transcript.js'
 import * as A from '../lib/actions.js'
 import { href, navigate } from '../lib/router.js'
 import { isChild, isFork, interactionList } from '../lib/model.js'
@@ -124,17 +124,19 @@ export function SessionView({ machineId, sessionId, parentSessionId, mode }) {
 		const title = sessionTitle(session)
 		openInWorkbench({ tab: 'sidechat', seedChip: { kind: 'main', title: title + ' (' + role + ')', text: '**' + role + ':**\n' + raw.slice(0, 4500), snippet: role + ': ' + oneLineSnippet(raw, 72) } })
 	}, [machineId, sessionId, session && session.title])
+	const running = !!(session && session.running) || !!(tr && tr.streams && Object.keys(tr.streams).length > 0)
+	const queue = useMemo(() => effectiveQueue(fol, tr), [fol && fol.control, tr && tr.inbox])
 	return html`<div class=${cx('session-split', wbOpen && 'wb-on')}>
 		<div class="session">
 		<${SessionHeader} machine=${machine} session=${session} machineId=${machineId} sessionId=${sessionId} tr=${tr} forkAt=${forkAt} searchOpen=${searchOpen} onToggleSearch=${() => setSearchOpen((o) => !o)} />
 		${searchOpen && html`<${SessionSearchBar} machineId=${machineId} sessionId=${sessionId} onClose=${() => setSearchOpen(false)} />`}
-		<${SubagentBar} machineId=${machineId} sessionId=${sessionId} online=${online} running=${!!(session && session.running)} catalog=${session && session.subagentCatalog} />
+		<${SubagentBar} machineId=${machineId} sessionId=${sessionId} online=${online} running=${running} catalog=${session && session.subagentCatalog} />
 		<${TranscriptPane} fol=${fol} sub=${sub} machine=${machine} session=${session} pending=${pending} onFork=${canFork ? forkAt : null} onReply=${!readOnly ? onReply : null} onAskSidechat=${!readOnly && online ? onAskSidechat : null} />
 		<${TodoDock} todos=${todosOf(session, tr)} />
-		${fol && fol.control && fol.control.queue.length > 0 && html`<${QueuePanel} queue=${fol.control.queue} machineId=${machineId} sessionId=${sessionId} disabled=${!online || readOnly} />`}
+		${queue.length > 0 && html`<${QueuePanel} queue=${queue} machineId=${machineId} sessionId=${sessionId} running=${running} disabled=${!online || readOnly} />`}
 		${readOnly
 			? html`<div class="composer-ro"><${Icon} name="lock" size=${13} /> ${isChild(session) ? 'Subagent session — read-only. Steer it through its parent session.' : 'This machine is read-only.'}${isChild(session) && session.parentSessionId ? html` <a href=${href.session(machineId, session.parentSessionId)}>Open parent</a>` : ''}</div>`
-			: html`<${Composer} machineId=${machineId} sessionId=${sessionId} running=${!!(session && session.running)} disabled=${!online} commands />`}
+			: html`<${Composer} machineId=${machineId} sessionId=${sessionId} running=${running} disabled=${!online} commands />`}
 		</div>
 		${wbOpen && html`<${Workbench} machine=${machine} session=${session} machineId=${machineId} sessionId=${sessionId} mainTr=${tr} pendingSeed=${scSeed} onConsumeSeed=${() => setScSeed(null)} />`}
 	</div>`
@@ -548,16 +550,26 @@ function SubagentBar({ machineId, sessionId, online, running, catalog }) {
 
 // ------------------------------------------------------------- queue
 
-function QueuePanel({ queue, machineId, sessionId, disabled }) {
+const isSteerPlacement = (p) => p === 'steer' || p === 'steering'
+
+function QueuePanel({ queue, machineId, sessionId, running, disabled }) {
 	const [open, setOpen] = useState(true)
+	const steeringCount = queue.filter((q) => isSteerPlacement(q.placement)).length
+	const queuedCount = queue.length - steeringCount
 	return html`<div class="queue">
-		<button class="queue-h" onClick=${() => setOpen(!open)}><${Icon} name=${open ? 'chevD' : 'chevR'} size=${13} /> Queued <span class="badge tone-muted">${queue.length}</span></button>
+		<button class="queue-h" onClick=${() => setOpen(!open)}>
+			<${Icon} name=${open ? 'chevD' : 'chevR'} size=${13} />
+			${steeringCount > 0 && queuedCount === 0
+				? html`Steering <span class="badge tone-warn">${steeringCount}</span>`
+				: html`Queued <span class="badge tone-muted">${queuedCount}</span>${steeringCount > 0 && html`<span class="badge tone-warn">${steeringCount} steering</span>`}`}
+		</button>
 		${open && html`<div class="queue-b">${queue.map((q) => {
 			const text = queueText(q)
+			const steering = isSteerPlacement(q.placement)
 			return html`<div class="queue-item" key=${q.id}>
-				<span class=${cx('qplace', q.placement)}>${q.placement || 'queued'}</span>
+				<span class=${cx('qplace', steering ? 'steering' : 'queued')}>${steering ? 'steering' : (q.placement || 'queued')}</span>
 				<span class="queue-text" title=${text}>${truncate(oneLine(text), 200) || '(attachment)'}</span>
-				<${AsyncButton} size="sm" kind="ghost" icon="steer" disabled=${disabled || q.placement === 'steer'} title="Steer: deliver at the next step" onClick=${() => A.updateQueue(machineId, sessionId, q.id, 'steer')}>Steer</${AsyncButton}>
+				${!steering && html`<${AsyncButton} size="sm" kind="ghost" icon="steer" disabled=${disabled || !running} title=${running ? 'Steer: deliver at the next step' : 'Steering is available only while the agent is running'} onClick=${() => A.updateQueue(machineId, sessionId, q.id, 'steer')}>Steer</${AsyncButton}>`}
 				<${AsyncButton} size="sm" kind="ghost" icon="x" disabled=${disabled} title="Remove from queue" onClick=${() => A.updateQueue(machineId, sessionId, q.id, 'remove')} />
 			</div>`
 		})}</div>`}
@@ -839,7 +851,7 @@ export function Composer({ machineId, sessionId, running, disabled, onSend, plac
 				<input ref=${fileInput} type="file" accept=${PROMPT_IMAGE_TYPES.join(',') + ',.png,.jpg,.jpeg,.webp,.gif'} multiple hidden onChange=${(e) => { const fs = Array.from(e.currentTarget.files || []); e.currentTarget.value = ''; addFiles(fs) }} />`}
 			${!compact && html`<${Button} kind=${stashOpen ? 'default' : 'ghost'} size="sm" icon="bookmark" title="Prompt stash" onClick=${() => { setStashOpen(!stashOpen); setTplOpen(false) }}>${stashItems.length > 0 ? stashItems.length : ''}</${Button}>`}
 			${!compact && html`<${Button} kind=${tplOpen ? 'default' : 'ghost'} size="sm" icon="template" title="Prompt templates" onClick=${() => { setTplOpen(!tplOpen); setStashOpen(false) }} />`}
-			${steerable && html`<span class=${cx(!running && 'hide-sm')}><${Toggle} checked=${steer} onChange=${setSteer} label="Steer" title="Steer: deliver into the running turn at its next step instead of queueing" disabled=${disabled} /></span>`}
+			${steerable && html`<${Toggle} checked=${steer} onChange=${setSteer} label="Steer" title="Steer: deliver into the running turn at its next step instead of queueing" disabled=${disabled} />`}
 			${attaching && html`<span class="muted sm"><${Spinner} size=${10} /> Attaching…</span>`}
 			${extra}
 			<span class="grow"></span>

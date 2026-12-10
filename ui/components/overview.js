@@ -174,6 +174,7 @@ function ActivityRow({ s, m, status }) {
 		<span class="act-meta">
 			<span class="act-machine"><${MachineDot} machine=${m || { id: s.machineId }} />${(m && m.label) || s.machineId}</span>
 			<${RowCost} s=${s} />
+			${s.queue > 0 && html`<${Badge} tone="muted" title=${s.queue + ' queued / steering'}>${s.queue} queued</${Badge}>`}
 			${s.pending > 0 ? html`<${Badge} tone="warn">${s.pending} waiting</${Badge}>` : st === 'ready' ? html`<span class="ok-text">finished ${timeAgo(s.finishedAt)}</span>` : html`<span class="muted">${timeAgo(s.updatedAt)}</span>`}
 		</span>
 		${todos && html`<${TodoPreview} todos=${todos} />`}

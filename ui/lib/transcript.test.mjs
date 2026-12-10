@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import assert from 'node:assert/strict'
-import { emptyTranscript, applyFrame, buildItems, prependRecords, addEvents, isHiddenUserMessage } from './transcript.js'
+import { emptyTranscript, applyFrame, buildItems, prependRecords, addEvents, isHiddenUserMessage, queueItemsFromInbox, effectiveQueue } from './transcript.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixtures = join(here, '..', '..', 'docs', 'dsh-wire-fixtures.jsonl')
@@ -142,6 +142,41 @@ test('DSH 0.2 tool/result (message-level toolCallId, meta on the event) pairs wi
 	assert.ok(items[0].result && items[0].result.text.startsWith('Thursday'))
 	assert.equal(items[0].result.meta.cwd, 'C:\\code')
 	assert.equal(items[0].orphan, undefined)
+})
+
+test('DSH 0.2 inbox projection and agent/inbox/spliced track queued and steering items', () => {
+	const m1 = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'queued follow-up' }], source: { kind: 'user', rpcId: 'r1' } }
+	const ctx = { id: 'ctx1', role: 'user', content: [{ type: 'text', text: 'plugin ctx' }], source: { kind: 'plugin', plugin: 'inst' } }
+	const s1 = { id: 's1', role: 'user', content: [{ type: 'text', text: 'steer now' }], source: { kind: 'user', rpcId: 'r2' } }
+	let tr = applyFrame(emptyTranscript(), {
+		type: 'snapshot',
+		header: {},
+		cursor: 10,
+		projections: { asOfSeq: 10, values: { inbox: { 'next-turn': [m1], 'next-step': [ctx] } } },
+		records: [],
+	})
+	assert.deepEqual(queueItemsFromInbox(tr.inbox).map((q) => [q.id, q.placement]), [['m1', 'queued']])
+	// Duplicate splice at seq <= asOfSeq is ignored
+	tr = applyFrame(tr, { type: 'event', event: { type: 'agent/inbox/spliced', seq: 10, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } } })
+	assert.equal(queueItemsFromInbox(tr.inbox).length, 1)
+	// Live steer arrives at seq 11
+	tr = applyFrame(tr, { type: 'event', event: { type: 'agent/inbox/spliced', seq: 11, data: { target: 'next-step', start: 1, removedCount: 0, inserted: [s1] } } })
+	assert.deepEqual(queueItemsFromInbox(tr.inbox).map((q) => [q.id, q.placement]), [['m1', 'queued'], ['s1', 'steering']])
+	// effectiveQueue prefers tr.inbox over empty fol.control.queue
+	assert.equal(effectiveQueue({ control: { queue: [] } }, tr).length, 2)
+	// Claiming s1 removes it from next-step and marks the admitted user/message as steered
+	tr = applyFrame(tr, { type: 'event', event: { type: 'agent/inbox/spliced', seq: 12, data: { target: 'next-step', start: 0, removedCount: 2, inserted: [] } } })
+	tr = applyFrame(tr, { type: 'event', event: { type: 'user/message', seq: 13, data: s1 } })
+	assert.deepEqual(queueItemsFromInbox(tr.inbox).map((q) => [q.id, q.placement]), [['m1', 'queued']])
+	const users = buildItems(tr).filter((i) => i.kind === 'user')
+	assert.equal(users.length, 1)
+	assert.equal(users[0].steered, true)
+	// Removing m1 empties the queue
+	tr = applyFrame(tr, { type: 'event', event: { type: 'agent/inbox/spliced', seq: 14, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } } })
+	assert.deepEqual(effectiveQueue({ control: { queue: [{ id: 'stale' }] } }, tr), [])
+	// Legacy DSH 0.1 host (no inbox projection) falls back to fol.control.queue
+	const legacyTr = applyFrame(emptyTranscript(), { type: 'snapshot', header: {}, cursor: 1, projections: { asOfSeq: 1, values: {} }, records: [] })
+	assert.deepEqual(effectiveQueue({ control: { queue: [{ id: 'q1', placement: 'queue' }] } }, legacyTr), [{ id: 'q1', placement: 'queue' }])
 })
 
 console.log(`\n${passed} tests passed`)

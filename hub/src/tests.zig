@@ -3,6 +3,7 @@ test {
     _ = @import("sqlite.zig");
     _ = @import("store.zig");
     _ = @import("ws.zig");
+    _ = @import("agents.zig");
     _ = @import("follow.zig");
     _ = @import("pricing.zig");
     _ = @import("settings.zig");

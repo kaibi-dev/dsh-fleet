@@ -855,7 +855,7 @@ a.stat:hover { border-color: var(--border-2); text-decoration: none; }
 .queue-item { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-05) 0; font-size: var(--fs-md); min-width: 0; }
 .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
 .qplace { font-size: var(--fs-2xs); font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: .05em; color: var(--text-3); background: var(--neutral-bg); height: 18px; line-height: 18px; padding: 0 var(--sp-15); border-radius: var(--r-xs); flex: none; }
-.qplace.steer { color: var(--accent); background: var(--accent-bg); }
+.qplace.steer, .qplace.steering { color: var(--warn); background: var(--warn-bg); }
 @media (max-width: 899px) { .queue-h, .queue-b { padding-left: var(--sp-3); padding-right: var(--sp-3); } .queue-h { height: var(--tap); } }
 
 /* composer */

@@ -41,6 +41,7 @@ export function UserMsg({ item, onReply, onAskSidechat, onSendToMain }) {
 				${onAskSidechat && html`<button class="btn btn-ghost btn-sm msg-act" title="Ask about this in side chat" onMouseDown=${(e) => { e.preventDefault(); onAskSidechat(item, selectedTextIn(e.currentTarget.closest('.msg'))) }}><${Icon} name="sidechat" size=${12} />Side chat</button>`}
 				${onSendToMain && html`<button class="btn btn-ghost btn-sm msg-act" title="Send to main thread composer" onMouseDown=${(e) => { e.preventDefault(); onSendToMain(item, selectedTextIn(e.currentTarget.closest('.msg'))) }}><${Icon} name="steer" size=${12} />To main</button>`}
 			</div>`}
+			${item.steered && html`<span class="qplace steering" title="Delivered mid-turn via steer">steered</span>`}
 			${item.time && html`<div class="msg-time">${fmtTime(item.time)}</div>`}
 		</div>
 	</div>`

@@ -517,32 +517,125 @@ fn countArr(v: ?Value) usize {
     };
 }
 
-fn setProj(f: *Fleet, s: *SessionMirror, key: []const u8, v: Value) void {
-    const raw = util.stringify(f.gpa, v) catch return;
+fn setProj(gpa: Allocator, s: *SessionMirror, key: []const u8, v: Value) void {
+    const raw = util.stringify(gpa, v) catch return;
     if (s.proj.getPtr(key)) |slot| {
-        f.gpa.free(slot.*);
+        gpa.free(slot.*);
         slot.* = raw;
     } else {
-        const k = f.gpa.dupe(u8, key) catch {
-            f.gpa.free(raw);
+        const k = gpa.dupe(u8, key) catch {
+            gpa.free(raw);
             return;
         };
-        s.proj.put(f.gpa, k, raw) catch {
-            f.gpa.free(k);
-            f.gpa.free(raw);
+        s.proj.put(gpa, k, raw) catch {
+            gpa.free(k);
+            gpa.free(raw);
         };
     }
 }
 
+fn inboxMessageSourceKind(msg: Value) []const u8 {
+    return util.str(util.field(msg, "source"), "kind") orelse "";
+}
+
+fn writeInboxQueueItem(jw: *Jw, msg: Value, placement: []const u8) !void {
+    const id = util.str(msg, "id") orelse return;
+    try jw.obj();
+    try jw.kStr("id", id);
+    try jw.kStr("placement", placement);
+    if (util.str(util.field(msg, "source"), "rpcId")) |rpc_id| {
+        try jw.kStr("rpcId", rpc_id);
+    }
+    try jw.key("content");
+    if (util.field(msg, "content")) |c| {
+        try jw.value(c);
+    } else {
+        try jw.arr();
+        try jw.endArr();
+    }
+    try jw.end();
+}
+
+const InboxQueue = struct { raw: []u8, count: usize };
+
+/// Convert a DSH 0.2.x `inbox` projection (`{"next-turn":[...],"next-step":[...]}`)
+/// into the normalized `[SessionQueuedItem]` array consumed by UI followers.
+/// Only user-facing items are surfaced: `next-turn` (excluding plugin injections) as
+/// `queued`, and `next-step` with `source.kind == "user"` as `steering`.
+fn inboxToQueueJson(a: Allocator, v: Value) !InboxQueue {
+    var jw: Jw = undefined;
+    jw.init(a);
+    try jw.arr();
+    var count: usize = 0;
+    if (util.arr(v, "next-turn")) |nt_items| {
+        for (nt_items) |msg| {
+            if (std.mem.eql(u8, inboxMessageSourceKind(msg), "plugin")) continue;
+            if (util.str(msg, "id") == null) continue;
+            try writeInboxQueueItem(&jw, msg, "queued");
+            count += 1;
+        }
+    }
+    if (util.arr(v, "next-step")) |ns_items| {
+        for (ns_items) |msg| {
+            if (!std.mem.eql(u8, inboxMessageSourceKind(msg), "user")) continue;
+            if (util.str(msg, "id") == null) continue;
+            try writeInboxQueueItem(&jw, msg, "steering");
+            count += 1;
+        }
+    }
+    try jw.endArr();
+    return .{ .raw = jw.written(), .count = count };
+}
+
+fn applyInboxQueue(gpa: Allocator, a: Allocator, s: *SessionMirror, v: Value) bool {
+    const q = inboxToQueueJson(a, v) catch return false;
+    const changed = if (s.queue_raw) |old| !std.mem.eql(u8, old, q.raw) else q.count > 0;
+    const dup = gpa.dupe(u8, q.raw) catch return false;
+    if (s.queue_raw) |old| gpa.free(old);
+    s.queue_raw = dup;
+    s.queue = q.count;
+    return changed;
+}
+
+/// Apply one projection entry; returns true when the session's queue representation changed.
+fn applyProjEntry(gpa: Allocator, a: Allocator, s: *SessionMirror, key: []const u8, val: Value) bool {
+    setProj(gpa, s, key, val);
+    if (std.mem.eql(u8, key, "inbox")) return applyInboxQueue(gpa, a, s, val);
+    return false;
+}
+
+/// Apply a `projection` control frame: supports both DSH 0.2.x (`changes: [{key, val}]`)
+/// and legacy DSH 0.1.x (top-level `key` + `value`). Returns true when the queue changed.
+fn applyProjectionFrame(gpa: Allocator, a: Allocator, s: *SessionMirror, v: Value) bool {
+    var queue_changed = false;
+    if (util.arr(v, "changes")) |changes| {
+        for (changes) |ch| {
+            const key = util.str(ch, "key") orelse continue;
+            const val = util.field(ch, "val") orelse util.field(ch, "value") orelse continue;
+            if (applyProjEntry(gpa, a, s, key, val)) queue_changed = true;
+        }
+        return queue_changed;
+    }
+    const key = util.str(v, "key") orelse return false;
+    if (util.field(v, "value")) |pv| {
+        if (applyProjEntry(gpa, a, s, key, pv)) queue_changed = true;
+    }
+    return queue_changed;
+}
+
+fn appendUniqueSid(a: Allocator, list: *std.ArrayList([]const u8), sid: []const u8) void {
+    for (list.items) |existing| if (std.mem.eql(u8, existing, sid)) return;
+    list.append(a, a.dupe(u8, sid) catch return) catch {};
+}
+
 fn onControl(f: *Fleet, link: *Link, v: Value) void {
     const t = util.str(v, "type") orelse return;
-    var touched: [64][]const u8 = undefined;
-    var nt: usize = 0;
     var arena: std.heap.ArenaAllocator = .init(f.gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    var touched: std.ArrayList([]const u8) = .empty;
+    var queue_sids: std.ArrayList([]const u8) = .empty;
     var need_list = false;
-    var queue_sid: ?[]const u8 = null;
     f.lock();
     if (std.mem.eql(u8, t, "baseline")) {
         const bv = util.field(v, "value");
@@ -550,26 +643,43 @@ fn onControl(f: *Fleet, link: *Link, v: Value) void {
             var it = projs.iterator();
             while (it.next()) |e| {
                 const s = link.sessions.get(e.key_ptr.*) orelse getOrCreateSession(f, link, e.key_ptr.*) orelse continue;
+                var q_changed = false;
                 if (util.obj(util.field(e.value_ptr.*, "values"))) |vals| {
                     var vi = vals.iterator();
-                    while (vi.next()) |pv| setProj(f, s, pv.key_ptr.*, pv.value_ptr.*);
+                    while (vi.next()) |pv| {
+                        if (applyProjEntry(f.gpa, a, s, pv.key_ptr.*, pv.value_ptr.*)) q_changed = true;
+                    }
                 }
-                if (nt < touched.len) {
-                    touched[nt] = a.dupe(u8, s.session_id) catch continue;
-                    nt += 1;
-                }
+                appendUniqueSid(a, &touched, s.session_id);
+                if (q_changed) appendUniqueSid(a, &queue_sids, s.session_id);
             }
         }
         if (util.obj(util.field(bv, "queues"))) |qs| {
             var it = qs.iterator();
             while (it.next()) |e| if (link.sessions.get(e.key_ptr.*)) |s| {
+                const raw = util.stringify(f.gpa, e.value_ptr.*) catch null;
+                if (raw) |r| {
+                    const changed = if (s.queue_raw) |old| !std.mem.eql(u8, old, r) else countArr(e.value_ptr.*) > 0;
+                    if (s.queue_raw) |x| f.gpa.free(x);
+                    s.queue_raw = r;
+                    if (changed) appendUniqueSid(a, &queue_sids, s.session_id);
+                }
                 s.queue = countArr(e.value_ptr.*);
+                appendUniqueSid(a, &touched, s.session_id);
             };
         }
         if (util.obj(util.field(bv, "jobs"))) |js| {
             var it = js.iterator();
             while (it.next()) |e| if (link.sessions.get(e.key_ptr.*)) |s| {
+                const raw = util.stringify(f.gpa, e.value_ptr.*) catch null;
+                if (raw) |r| {
+                    const changed = if (s.jobs_raw) |old| !std.mem.eql(u8, old, r) else countRunningJobs(e.value_ptr.*) > 0;
+                    if (s.jobs_raw) |x| f.gpa.free(x);
+                    s.jobs_raw = r;
+                    if (changed) appendUniqueSid(a, &queue_sids, s.session_id);
+                }
                 s.jobs = countRunningJobs(e.value_ptr.*);
+                appendUniqueSid(a, &touched, s.session_id);
             };
         }
     } else if (std.mem.eql(u8, t, "projection")) {
@@ -577,12 +687,11 @@ fn onControl(f: *Fleet, link: *Link, v: Value) void {
             f.unlock();
             return;
         };
-        const key = util.str(v, "key") orelse "";
         if (link.sessions.get(sid) == null) need_list = true;
         if (getOrCreateSession(f, link, sid)) |s| {
-            if (util.field(v, "value")) |pv| setProj(f, s, key, pv);
-            touched[0] = a.dupe(u8, sid) catch "";
-            nt = 1;
+            const q_changed = applyProjectionFrame(f.gpa, a, s, v);
+            appendUniqueSid(a, &touched, sid);
+            if (q_changed) appendUniqueSid(a, &queue_sids, sid);
         }
     } else if (std.mem.eql(u8, t, "queue") or std.mem.eql(u8, t, "jobs")) {
         const sid = util.str(v, "sessionId") orelse {
@@ -604,14 +713,13 @@ fn onControl(f: *Fleet, link: *Link, v: Value) void {
                     s.jobs = countRunningJobs(fv);
                 }
             }
-            touched[0] = a.dupe(u8, sid) catch "";
-            nt = 1;
-            queue_sid = touched[0];
+            appendUniqueSid(a, &touched, sid);
+            appendUniqueSid(a, &queue_sids, sid);
         }
     }
     f.unlock();
-    for (touched[0..nt]) |sid| markDirty(f, link, sid);
-    if (queue_sid) |sid| @import("follow.zig").pushControl(f, link.machine_id, sid);
+    for (touched.items) |sid| markDirty(f, link, sid);
+    for (queue_sids.items) |sid| @import("follow.zig").pushControl(f, link.machine_id, sid);
     if (need_list) refreshList(f, link);
 }
 
@@ -890,7 +998,7 @@ pub fn setSessionTitle(f: *Fleet, mid: []const u8, sid: []const u8, title: []con
     const link = f.links.get(mid);
     if (link) |l| {
         if (l.sessions.get(sid)) |s| {
-            setProj(f, s, "title", .{ .string = title });
+            setProj(f.gpa, s, "title", .{ .string = title });
             s.dirty = true;
             f.dirty_any.store(true, .release);
         }
@@ -990,4 +1098,98 @@ pub fn pinger(f: *Fleet) void {
         const m = std.fmt.bufPrint(&b, "{{\"t\":\"ping\",\"ts\":{d}}}", .{util.nowMs()}) catch continue;
         for (conns[0..n]) |c| c.write(m, .text) catch {};
     }
+}
+
+test "inboxToQueueJson maps next-turn queued and next-step user steering, skipping plugin context" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const raw =
+        \\{
+        \\  "next-turn": [
+        \\    {"id":"m1","role":"user","content":[{"type":"text","text":"follow up"}],"source":{"kind":"user","rpcId":"r1"}},
+        \\    {"id":"m-plug","role":"user","content":[{"type":"text","text":"internal"}],"source":{"kind":"plugin","plugin":"x"}}
+        \\  ],
+        \\  "next-step": [
+        \\    {"id":"m-ctx","role":"user","content":[{"type":"text","text":"instructions"}],"source":{"kind":"plugin","plugin":"inst"}},
+        \\    {"id":"m2","role":"user","content":[{"type":"text","text":"steer now"}],"source":{"kind":"user","rpcId":"r2"}}
+        \\  ]
+        \\}
+    ;
+    var parsed = try util.parse(aa, raw);
+    defer parsed.deinit();
+    const q = try inboxToQueueJson(aa, parsed.value);
+    try std.testing.expectEqual(@as(usize, 2), q.count);
+    var qp = try util.parse(aa, q.raw);
+    defer qp.deinit();
+    const arr = qp.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), arr.len);
+    try std.testing.expectEqualStrings("m1", util.str(arr[0], "id").?);
+    try std.testing.expectEqualStrings("queued", util.str(arr[0], "placement").?);
+    try std.testing.expectEqualStrings("r1", util.str(arr[0], "rpcId").?);
+    try std.testing.expectEqualStrings("m2", util.str(arr[1], "id").?);
+    try std.testing.expectEqualStrings("steering", util.str(arr[1], "placement").?);
+    try std.testing.expectEqualStrings("r2", util.str(arr[1], "rpcId").?);
+}
+
+test "applyProjectionFrame handles DSH 0.2 changes array and legacy 0.1 key/value" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var s: SessionMirror = .{ .session_id = try gpa.dupe(u8, "s1") };
+    defer {
+        gpa.free(s.session_id);
+        if (s.summary) |x| gpa.free(x);
+        if (s.queue_raw) |x| gpa.free(x);
+        if (s.jobs_raw) |x| gpa.free(x);
+        var it = s.proj.iterator();
+        while (it.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        s.proj.deinit(gpa);
+    }
+
+    // DSH 0.2.x projection frame with changes array
+    const f02 =
+        \\{
+        \\  "type": "projection",
+        \\  "sessionId": "s1",
+        \\  "seq": 12,
+        \\  "changes": [
+        \\    {"key": "title", "val": "Fix queue"},
+        \\    {"key": "inbox", "val": {"next-turn": [{"id":"q1","role":"user","content":[{"type":"text","text":"next"}],"source":{"kind":"user"}}], "next-step": []}}
+        \\  ]
+        \\}
+    ;
+    var p02 = try util.parse(aa, f02);
+    defer p02.deinit();
+    try std.testing.expect(applyProjectionFrame(gpa, aa, &s, p02.value));
+    try std.testing.expectEqual(@as(usize, 1), s.queue);
+    try std.testing.expectEqualStrings("\"Fix queue\"", s.proj.get("title").?);
+    try std.testing.expect(s.queue_raw != null);
+
+    // Same inbox again -> queue_changed is false
+    try std.testing.expect(!applyProjectionFrame(gpa, aa, &s, p02.value));
+
+    // Emptying inbox -> queue_changed is true and queue returns to 0
+    const f02_empty =
+        \\{"type":"projection","sessionId":"s1","seq":13,"changes":[{"key":"inbox","val":{"next-turn":[],"next-step":[]}}]}
+    ;
+    var p02e = try util.parse(aa, f02_empty);
+    defer p02e.deinit();
+    try std.testing.expect(applyProjectionFrame(gpa, aa, &s, p02e.value));
+    try std.testing.expectEqual(@as(usize, 0), s.queue);
+    try std.testing.expectEqualStrings("[]", s.queue_raw.?);
+
+    // Legacy DSH 0.1.x projection frame with top-level key + value
+    const f01 =
+        \\{"type":"projection","sessionId":"s1","key":"title","value":"Legacy Title"}
+    ;
+    var p01 = try util.parse(aa, f01);
+    defer p01.deinit();
+    try std.testing.expect(!applyProjectionFrame(gpa, aa, &s, p01.value));
+    try std.testing.expectEqualStrings("\"Legacy Title\"", s.proj.get("title").?);
 }
