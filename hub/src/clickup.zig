@@ -320,10 +320,13 @@ fn collectRefs(a: Allocator, prefixes: []const []const u8) Refs {
 
 // ---------------------------------------------------------------- ClickUp HTTP
 
+var cu_mu: Io.Mutex = .init;
 var cu_client: ?std.http.Client = null;
 const cu_timeout_s = 20;
 
 fn cuClient() *std.http.Client {
+    cu_mu.lockUncancelable(util.io);
+    defer cu_mu.unlock(util.io);
     if (cu_client == null) cu_client = .{ .allocator = util.gpa, .io = util.io };
     return &cu_client.?;
 }
@@ -360,6 +363,32 @@ fn cuGet(a: Allocator, token: []const u8, path: []const u8) !Resp {
     defer req.deinit();
     armTimeouts(&req);
     try req.sendBodiless();
+    var redirect_buf: [8192]u8 = undefined;
+    var resp = try req.receiveHead(&redirect_buf);
+    const status: u16 = @intCast(@backingInt(resp.head.status));
+    var tb: [8192]u8 = undefined;
+    const rd = resp.reader(&tb);
+    const body = rd.allocRemaining(a, .limited(8 << 20)) catch return error.ReadFailed;
+    return .{ .status = status, .body = body };
+}
+
+fn cuPut(a: Allocator, token: []const u8, path: []const u8, payload: []const u8) !Resp {
+    const url = try std.fmt.allocPrint(a, "https://api.clickup.com/api/v2{s}", .{path});
+    const auth = try authHeader(a, token);
+    const uri = try std.Uri.parse(url);
+    net.refreshTls(cuClient());
+    var req = try cuClient().request(.PUT, uri, .{
+        .headers = .{
+            .authorization = .{ .override = auth },
+            .content_type = .{ .override = "application/json" },
+            .user_agent = .{ .override = "dsh-fleet-hub" },
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .keep_alive = false,
+    });
+    defer req.deinit();
+    armTimeouts(&req);
+    try req.sendBodyComplete(@constCast(payload));
     var redirect_buf: [8192]u8 = undefined;
     var resp = try req.receiveHead(&redirect_buf);
     const status: u16 = @intCast(@backingInt(resp.head.status));
@@ -522,8 +551,26 @@ var cache: std.StringHashMapUnmanaged(CacheEnt) = .empty;
 /// Set by API threads; only the poller clears the map itself.
 var cache_clear: std.atomic.Value(bool) = .init(false);
 
+var hier_mu: Io.Mutex = .init;
+var hier_raw: ?[]u8 = null;
+var hier_team: ?[]u8 = null;
+var hier_at: i64 = 0;
+const HIER_TTL_MS: i64 = 5 * 60_000;
+
+fn clearHierarchyCache() void {
+    const g = util.gpa;
+    hier_mu.lockUncancelable(util.io);
+    defer hier_mu.unlock(util.io);
+    if (hier_raw) |x| g.free(x);
+    if (hier_team) |x| g.free(x);
+    hier_raw = null;
+    hier_team = null;
+    hier_at = 0;
+}
+
 fn clearCache() void {
     cache_clear.store(true, .release);
+    clearHierarchyCache();
 }
 
 fn clearCacheNow() void {
@@ -735,7 +782,500 @@ pub fn api(req: *Request, s: []const []const u8, actor: []const u8) !void {
         publish();
         return server.respondJson(req, .ok, "{\"ok\":true}");
     }
+    if (s.len == 1 and eq(s[0], "hierarchy") and m == .GET) return handleHierarchy(req);
+    if (s.len == 1 and eq(s[0], "tasks") and m == .GET) return handleTasksList(req);
+    if (s.len == 2 and eq(s[0], "tasks") and m == .GET) return handleTaskDetail(req, s[1]);
+    if (s.len == 2 and eq(s[0], "tasks") and (m == .PATCH or m == .PUT)) return handleTaskUpdate(req, s[1], actor);
+    if (s.len == 3 and eq(s[0], "tasks") and eq(s[2], "status") and m == .POST) return handleTaskUpdate(req, s[1], actor);
     return server.respondError(req, .not_found, "not-found", "unknown endpoint");
+}
+
+// ---------------------------------------------------------------- Board API
+
+fn safeId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-')) return false;
+    return true;
+}
+
+fn intOrStr(v: ?Value, key: []const u8) ?i64 {
+    if (util.int(v, key)) |n| return n;
+    if (util.str(v, key)) |s| return std.fmt.parseInt(i64, s, 10) catch null;
+    return null;
+}
+
+fn utf8Trunc(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
+fn writeStatuses(jw: *Jw, statuses: []const Value) !void {
+    try jw.arr();
+    for (statuses) |st| {
+        const name = util.str(st, "status") orelse continue;
+        try jw.obj();
+        try jw.kStr("status", name);
+        try jw.kOptStr("color", util.str(st, "color"));
+        try jw.kOptStr("type", util.str(st, "type"));
+        try jw.kOptInt("orderindex", intOrStr(st, "orderindex"));
+        try jw.end();
+    }
+    try jw.endArr();
+}
+
+fn writeListMeta(jw: *Jw, l: Value) !void {
+    try jw.obj();
+    try jw.kOptStr("id", util.str(l, "id"));
+    try jw.kOptStr("name", util.str(l, "name"));
+    try jw.kInt("taskCount", intOrStr(l, "task_count") orelse 0);
+    try jw.key("statuses");
+    try writeStatuses(jw, util.arr(l, "statuses") orelse &.{});
+    try jw.end();
+}
+
+/// GET /api/v1/clickup/hierarchy[?refresh=1]
+fn handleHierarchy(req: *Request) !void {
+    const a = req.a;
+    const cfg = loadConfig(a);
+    const token = cfg.api_key orelse return server.respondError(req, .precondition_failed, "clickup/not-linked", "link a ClickUp token in Settings first");
+    const team_id = cfg.team_id orelse return server.respondError(req, .precondition_failed, "clickup/no-workspace", "select a ClickUp workspace in Settings first");
+    if (!safeId(team_id)) return server.respondError(req, .bad_request, "clickup/bad-team", "invalid ClickUp workspace id");
+
+    const force = if (util.queryParam(req.query, "refresh")) |r| eq(r, "1") or eq(r, "true") else false;
+    const now = util.nowMs();
+    if (!force) {
+        hier_mu.lockUncancelable(util.io);
+        const hit = if (hier_raw != null and hier_team != null and eq(hier_team.?, team_id) and (now - hier_at) < HIER_TTL_MS)
+            a.dupe(u8, hier_raw.?) catch null
+        else
+            null;
+        hier_mu.unlock(util.io);
+        if (hit) |raw| return server.respondJson(req, .ok, raw);
+    }
+
+    // Authenticated user (optional, for "Assigned to me").
+    var me_val: ?Value = null;
+    if (cuGet(a, token, "/user")) |ures| {
+        if (ures.status == 401 or ures.status == 403) return server.respondError(req, .bad_request, "clickup/rejected", "ClickUp rejected the API token");
+        if (ures.status == 200) {
+            const uv = std.json.parseFromSliceLeaky(Value, a, ures.body, .{}) catch null;
+            me_val = util.field(uv, "user");
+        }
+    } else |_| {}
+
+    const sp_path = try std.fmt.allocPrint(a, "/team/{s}/space?archived=false", .{team_id});
+    const sp_res = cuGet(a, token, sp_path) catch return server.respondError(req, .bad_gateway, "clickup/unreachable", "could not reach ClickUp API");
+    if (sp_res.status == 401 or sp_res.status == 403) return server.respondError(req, .bad_request, "clickup/rejected", "ClickUp rejected the API token");
+    if (sp_res.status == 429) return server.respondError(req, .too_many_requests, "clickup/rate-limited", "ClickUp rate limit reached; try again shortly");
+    if (sp_res.status != 200) return server.respondError(req, .bad_gateway, "clickup/error", try std.fmt.allocPrint(a, "ClickUp returned HTTP {d}", .{sp_res.status}));
+
+    const sp_v = std.json.parseFromSliceLeaky(Value, a, sp_res.body, .{}) catch return server.respondError(req, .bad_gateway, "clickup/bad-response", "invalid ClickUp response");
+
+    var jw: Jw = undefined;
+    jw.init(a);
+    try jw.obj();
+    try jw.kStr("teamId", team_id);
+    try jw.kOptStr("teamName", cfg.team_name);
+    try jw.key("me");
+    if (me_val) |mv| {
+        try jw.obj();
+        try jw.kOptInt("id", intOrStr(mv, "id"));
+        try jw.kOptStr("username", util.str(mv, "username") orelse util.str(mv, "email"));
+        try jw.kOptStr("initials", util.str(mv, "initials"));
+        try jw.kOptStr("color", util.str(mv, "color"));
+        try jw.end();
+    } else try jw.nul();
+
+    try jw.key("spaces");
+    try jw.arr();
+    const spaces = util.arr(sp_v, "spaces") orelse &.{};
+    for (spaces[0..@min(spaces.len, 30)]) |sp| {
+        const sid = util.str(sp, "id") orelse continue;
+        if (!safeId(sid)) continue;
+        try jw.obj();
+        try jw.kStr("id", sid);
+        try jw.kStr("name", util.str(sp, "name") orelse "Space");
+        try jw.kOptStr("color", util.str(sp, "color"));
+        try jw.key("statuses");
+        try writeStatuses(&jw, util.arr(sp, "statuses") orelse &.{});
+
+        // Folders (each contains its own lists)
+        try jw.key("folders");
+        try jw.arr();
+        const fpath = try std.fmt.allocPrint(a, "/space/{s}/folder?archived=false", .{sid});
+        if (cuGet(a, token, fpath)) |fres| {
+            if (fres.status == 200) {
+                if (std.json.parseFromSliceLeaky(Value, a, fres.body, .{})) |fv| {
+                    for (util.arr(fv, "folders") orelse &.{}) |fld| {
+                        const fid = util.str(fld, "id") orelse continue;
+                        try jw.obj();
+                        try jw.kStr("id", fid);
+                        try jw.kStr("name", util.str(fld, "name") orelse "Folder");
+                        try jw.key("lists");
+                        try jw.arr();
+                        for (util.arr(fld, "lists") orelse &.{}) |lst| {
+                            if (util.str(lst, "id") == null) continue;
+                            try writeListMeta(&jw, lst);
+                        }
+                        try jw.endArr();
+                        try jw.end();
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+        try jw.endArr();
+
+        // Folderless lists
+        try jw.key("lists");
+        try jw.arr();
+        const lpath = try std.fmt.allocPrint(a, "/space/{s}/list?archived=false", .{sid});
+        if (cuGet(a, token, lpath)) |lres| {
+            if (lres.status == 200) {
+                if (std.json.parseFromSliceLeaky(Value, a, lres.body, .{})) |lv| {
+                    for (util.arr(lv, "lists") orelse &.{}) |lst| {
+                        if (util.str(lst, "id") == null) continue;
+                        try writeListMeta(&jw, lst);
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+        try jw.endArr();
+        try jw.end();
+    }
+    try jw.endArr();
+    try jw.kInt("fetchedAt", now);
+    try jw.end();
+
+    const out = jw.written();
+    const g = util.gpa;
+    const raw_copy = g.dupe(u8, out) catch null;
+    const team_copy = g.dupe(u8, team_id) catch null;
+    if (raw_copy != null and team_copy != null) {
+        hier_mu.lockUncancelable(util.io);
+        if (hier_raw) |x| g.free(x);
+        if (hier_team) |x| g.free(x);
+        hier_raw = raw_copy;
+        hier_team = team_copy;
+        hier_at = now;
+        hier_mu.unlock(util.io);
+    } else {
+        if (raw_copy) |x| g.free(x);
+        if (team_copy) |x| g.free(x);
+    }
+    return server.respondJson(req, .ok, out);
+}
+
+fn writeBoardTask(jw: *Jw, task: Value, full: bool) !void {
+    const id = util.str(task, "id") orelse "";
+    const custom_id = util.str(task, "custom_id");
+    try jw.obj();
+    try jw.kStr("id", id);
+    try jw.kOptStr("customId", custom_id);
+    try jw.kStr("ref", custom_id orelse id);
+    try jw.kOptStr("name", util.str(task, "name"));
+    try jw.kOptStr("url", util.str(task, "url"));
+    try jw.kOptStr("parent", util.str(task, "parent"));
+
+    const raw_desc = util.str(task, "markdown_description") orelse util.str(task, "text_content") orelse util.str(task, "description");
+    if (full) {
+        try jw.kOptStr("markdownDescription", if (util.str(task, "markdown_description")) |d| utf8Trunc(d, 48 * 1024) else null);
+        try jw.kOptStr("description", if (raw_desc) |d| utf8Trunc(d, 48 * 1024) else null);
+    } else {
+        try jw.kOptStr("description", if (raw_desc) |d| utf8Trunc(d, 800) else null);
+    }
+
+    const st = util.field(task, "status");
+    try jw.key("status");
+    try jw.obj();
+    try jw.kOptStr("name", util.str(st, "status"));
+    try jw.kOptStr("color", util.str(st, "color"));
+    try jw.kOptStr("type", util.str(st, "type"));
+    try jw.kOptInt("orderindex", intOrStr(st, "orderindex"));
+    try jw.end();
+
+    const prio = util.field(task, "priority");
+    try jw.key("priority");
+    if (prio != null and prio.? != .null) {
+        try jw.obj();
+        try jw.kOptStr("id", util.str(prio, "id"));
+        try jw.kOptStr("level", util.str(prio, "priority"));
+        try jw.kOptStr("color", util.str(prio, "color"));
+        try jw.end();
+    } else try jw.nul();
+
+    const list = util.field(task, "list");
+    try jw.key("list");
+    try jw.obj();
+    try jw.kOptStr("id", util.str(list, "id"));
+    try jw.kOptStr("name", util.str(list, "name"));
+    try jw.end();
+
+    const folder = util.field(task, "folder");
+    try jw.key("folder");
+    try jw.obj();
+    try jw.kOptStr("id", util.str(folder, "id"));
+    try jw.kOptStr("name", util.str(folder, "name"));
+    try jw.kBool("hidden", util.boolean(folder, "hidden") orelse false);
+    try jw.end();
+
+    const space = util.field(task, "space");
+    try jw.key("space");
+    try jw.obj();
+    try jw.kOptStr("id", util.str(space, "id"));
+    try jw.end();
+
+    try jw.key("assignees");
+    try jw.arr();
+    for (util.arr(task, "assignees") orelse &.{}) |u| {
+        try jw.obj();
+        try jw.kOptInt("id", intOrStr(u, "id"));
+        try jw.kOptStr("username", util.str(u, "username") orelse util.str(u, "email"));
+        try jw.kOptStr("initials", util.str(u, "initials"));
+        try jw.kOptStr("color", util.str(u, "color"));
+        try jw.end();
+    }
+    try jw.endArr();
+
+    try jw.key("tags");
+    try jw.arr();
+    for (util.arr(task, "tags") orelse &.{}) |tg| {
+        const tname = util.str(tg, "name") orelse continue;
+        try jw.obj();
+        try jw.kStr("name", tname);
+        try jw.kOptStr("bg", util.str(tg, "tag_bg"));
+        try jw.kOptStr("fg", util.str(tg, "tag_fg"));
+        try jw.end();
+    }
+    try jw.endArr();
+
+    // Checklist counts
+    var chk_total: i64 = 0;
+    var chk_done: i64 = 0;
+    const checklists = util.arr(task, "checklists") orelse &.{};
+    for (checklists) |cl| {
+        const res_n = intOrStr(cl, "resolved") orelse 0;
+        const unres_n = intOrStr(cl, "unresolved") orelse 0;
+        chk_done += res_n;
+        chk_total += res_n + unres_n;
+    }
+    try jw.kInt("checklistTotal", chk_total);
+    try jw.kInt("checklistResolved", chk_done);
+
+    if (full) {
+        try jw.key("checklists");
+        try jw.arr();
+        for (checklists) |cl| {
+            try jw.obj();
+            try jw.kOptStr("id", util.str(cl, "id"));
+            try jw.kOptStr("name", util.str(cl, "name"));
+            try jw.key("items");
+            try jw.arr();
+            for (util.arr(cl, "items") orelse &.{}) |it| {
+                try jw.obj();
+                try jw.kOptStr("id", util.str(it, "id"));
+                try jw.kOptStr("name", util.str(it, "name"));
+                try jw.kBool("resolved", util.boolean(it, "resolved") orelse false);
+                try jw.end();
+            }
+            try jw.endArr();
+            try jw.end();
+        }
+        try jw.endArr();
+
+        try jw.key("subtasks");
+        try jw.arr();
+        for (util.arr(task, "subtasks") orelse &.{}) |sub| {
+            try jw.obj();
+            try jw.kOptStr("id", util.str(sub, "id"));
+            try jw.kOptStr("customId", util.str(sub, "custom_id"));
+            try jw.kOptStr("name", util.str(sub, "name"));
+            try jw.kOptStr("url", util.str(sub, "url"));
+            const sst = util.field(sub, "status");
+            try jw.key("status");
+            try jw.obj();
+            try jw.kOptStr("name", util.str(sst, "status"));
+            try jw.kOptStr("color", util.str(sst, "color"));
+            try jw.kOptStr("type", util.str(sst, "type"));
+            try jw.end();
+            try jw.end();
+        }
+        try jw.endArr();
+    }
+
+    try jw.kOptInt("dueDate", msOf(task, "due_date"));
+    try jw.kOptInt("updatedAt", msOf(task, "date_updated"));
+    try jw.kOptInt("createdAt", msOf(task, "date_created"));
+    try jw.end();
+}
+
+/// GET /api/v1/clickup/tasks?listId=...&folderId=...&spaceId=...&assignee=...&includeClosed=0&subtasks=1&page=0
+fn handleTasksList(req: *Request) !void {
+    const a = req.a;
+    const cfg = loadConfig(a);
+    const token = cfg.api_key orelse return server.respondError(req, .precondition_failed, "clickup/not-linked", "link a ClickUp token in Settings first");
+    const team_id = cfg.team_id orelse return server.respondError(req, .precondition_failed, "clickup/no-workspace", "select a ClickUp workspace in Settings first");
+    if (!safeId(team_id)) return server.respondError(req, .bad_request, "clickup/bad-team", "invalid ClickUp workspace id");
+
+    const list_id = util.queryParam(req.query, "listId");
+    const folder_id = util.queryParam(req.query, "folderId");
+    const space_id = util.queryParam(req.query, "spaceId");
+    const assignee = util.queryParam(req.query, "assignee");
+    if (list_id) |x| if (x.len > 0 and !safeId(x)) return server.respondError(req, .bad_request, "bad-request", "invalid listId");
+    if (folder_id) |x| if (x.len > 0 and !safeId(x)) return server.respondError(req, .bad_request, "bad-request", "invalid folderId");
+    if (space_id) |x| if (x.len > 0 and !safeId(x)) return server.respondError(req, .bad_request, "bad-request", "invalid spaceId");
+    if (assignee) |x| if (x.len > 0 and !safeId(x)) return server.respondError(req, .bad_request, "bad-request", "invalid assignee");
+
+    const inc_closed = if (util.queryParam(req.query, "includeClosed")) |x| eq(x, "1") or eq(x, "true") else false;
+    const subtasks = if (util.queryParam(req.query, "subtasks")) |x| !(eq(x, "0") or eq(x, "false")) else true;
+    const page_raw = if (util.queryParam(req.query, "page")) |x| std.fmt.parseInt(i64, x, 10) catch 0 else 0;
+    const page: i64 = @max(0, @min(page_raw, 20));
+
+    var path_buf: std.ArrayList(u8) = .empty;
+    if (list_id != null and list_id.?.len > 0) {
+        try path_buf.appendSlice(a, try std.fmt.allocPrint(a, "/list/{s}/task?archived=false&include_closed={s}&subtasks={s}&page={d}", .{
+            list_id.?,
+            if (inc_closed) "true" else "false",
+            if (subtasks) "true" else "false",
+            page,
+        }));
+    } else {
+        try path_buf.appendSlice(a, try std.fmt.allocPrint(a, "/team/{s}/task?order_by=updated&reverse=true&include_closed={s}&subtasks={s}&page={d}", .{
+            team_id,
+            if (inc_closed) "true" else "false",
+            if (subtasks) "true" else "false",
+            page,
+        }));
+        if (space_id) |sid| if (sid.len > 0) try path_buf.appendSlice(a, try std.fmt.allocPrint(a, "&space_ids[]={s}", .{sid}));
+        if (folder_id) |fid| if (fid.len > 0) try path_buf.appendSlice(a, try std.fmt.allocPrint(a, "&project_ids[]={s}", .{fid}));
+    }
+    if (assignee) |as| if (as.len > 0) try path_buf.appendSlice(a, try std.fmt.allocPrint(a, "&assignees[]={s}", .{as}));
+
+    const res = cuGet(a, token, path_buf.items) catch return server.respondError(req, .bad_gateway, "clickup/unreachable", "could not reach ClickUp API");
+    if (res.status == 401 or res.status == 403) return server.respondError(req, .bad_request, "clickup/rejected", "ClickUp rejected the API token");
+    if (res.status == 429) return server.respondError(req, .too_many_requests, "clickup/rate-limited", "ClickUp rate limit reached; try again shortly");
+    if (res.status != 200) return server.respondError(req, .bad_gateway, "clickup/error", try std.fmt.allocPrint(a, "ClickUp returned HTTP {d}", .{res.status}));
+
+    const v = std.json.parseFromSliceLeaky(Value, a, res.body, .{}) catch return server.respondError(req, .bad_gateway, "clickup/bad-response", "invalid ClickUp response");
+    const tasks = util.arr(v, "tasks") orelse &.{};
+    const last_page = util.boolean(v, "last_page") orelse (tasks.len < 100);
+
+    var jw: Jw = undefined;
+    jw.init(a);
+    try jw.obj();
+    try jw.key("tasks");
+    try jw.arr();
+    for (tasks) |t| try writeBoardTask(&jw, t, false);
+    try jw.endArr();
+    try jw.kBool("lastPage", last_page);
+    try jw.kInt("page", page);
+    try jw.kInt("fetchedAt", util.nowMs());
+    try jw.end();
+    return server.respondJson(req, .ok, jw.written());
+}
+
+/// GET /api/v1/clickup/tasks/{taskId}
+fn handleTaskDetail(req: *Request, task_id: []const u8) !void {
+    const a = req.a;
+    if (!safeId(task_id)) return server.respondError(req, .bad_request, "bad-request", "invalid task id");
+    const cfg = loadConfig(a);
+    const token = cfg.api_key orelse return server.respondError(req, .precondition_failed, "clickup/not-linked", "link a ClickUp token in Settings first");
+
+    const path = try std.fmt.allocPrint(a, "/task/{s}?include_subtasks=true&include_markdown_description=true", .{task_id});
+    const res = cuGet(a, token, path) catch return server.respondError(req, .bad_gateway, "clickup/unreachable", "could not reach ClickUp API");
+    if (res.status == 404) return server.respondError(req, .not_found, "clickup/not-found", "ClickUp task not found");
+    if (res.status == 401 or res.status == 403) return server.respondError(req, .bad_request, "clickup/rejected", "ClickUp rejected the API token");
+    if (res.status == 429) return server.respondError(req, .too_many_requests, "clickup/rate-limited", "ClickUp rate limit reached");
+    if (res.status != 200) return server.respondError(req, .bad_gateway, "clickup/error", try std.fmt.allocPrint(a, "ClickUp returned HTTP {d}", .{res.status}));
+
+    const task_v = std.json.parseFromSliceLeaky(Value, a, res.body, .{}) catch return server.respondError(req, .bad_gateway, "clickup/bad-response", "invalid ClickUp response");
+
+    // Fetch comments (best effort).
+    var comments_v: ?Value = null;
+    const cpath = try std.fmt.allocPrint(a, "/task/{s}/comment", .{task_id});
+    if (cuGet(a, token, cpath)) |cres| {
+        if (cres.status == 200) comments_v = std.json.parseFromSliceLeaky(Value, a, cres.body, .{}) catch null;
+    } else |_| {}
+
+    var jw: Jw = undefined;
+    jw.init(a);
+    try jw.obj();
+    try jw.key("task");
+    try writeBoardTask(&jw, task_v, true);
+    try jw.key("comments");
+    try jw.arr();
+    const comments = util.arr(comments_v, "comments") orelse &.{};
+    for (comments[0..@min(comments.len, 20)]) |cm| {
+        const text = util.str(cm, "comment_text") orelse continue;
+        const user = util.field(cm, "user");
+        try jw.obj();
+        try jw.kOptStr("id", util.str(cm, "id"));
+        try jw.kOptStr("user", util.str(user, "username") orelse util.str(user, "email"));
+        try jw.kOptStr("initials", util.str(user, "initials"));
+        try jw.kOptStr("color", util.str(user, "color"));
+        try jw.kStr("text", utf8Trunc(text, 4000));
+        try jw.kOptInt("date", msOf(cm, "date"));
+        try jw.end();
+    }
+    try jw.endArr();
+    try jw.end();
+    return server.respondJson(req, .ok, jw.written());
+}
+
+/// PATCH /api/v1/clickup/tasks/{taskId}  or  POST /api/v1/clickup/tasks/{taskId}/status
+fn handleTaskUpdate(req: *Request, task_id: []const u8, actor: []const u8) !void {
+    const a = req.a;
+    if (!safeId(task_id)) return server.respondError(req, .bad_request, "bad-request", "invalid task id");
+    const cfg = loadConfig(a);
+    const token = cfg.api_key orelse return server.respondError(req, .precondition_failed, "clickup/not-linked", "link a ClickUp token in Settings first");
+    const v = reqBody(req) orelse return server.respondError(req, .bad_request, "bad-request", "JSON body required");
+    const status = std.mem.trim(u8, util.str(v, "status") orelse "", " \t\r\n");
+    if (status.len == 0 or status.len > 80) return server.respondError(req, .bad_request, "bad-request", "status is required");
+    var body: Jw = undefined;
+    body.init(a);
+    try body.obj();
+    try body.kStr("status", status);
+    try body.end();
+
+    const path = try std.fmt.allocPrint(a, "/task/{s}", .{task_id});
+    const res = cuPut(a, token, path, body.written()) catch return server.respondError(req, .bad_gateway, "clickup/unreachable", "could not reach ClickUp API");
+    const rv = std.json.parseFromSliceLeaky(Value, a, res.body, .{}) catch null;
+    if (res.status < 200 or res.status >= 300) {
+        const msg = util.str(rv, "err") orelse util.str(rv, "ECODE") orelse try std.fmt.allocPrint(a, "ClickUp rejected update (HTTP {d})", .{res.status});
+        return server.respondError(req, .bad_request, "clickup/update-failed", msg);
+    }
+    clearCache();
+    poke();
+    const detail = try std.fmt.allocPrint(a, "{s} -> {s}", .{ task_id, status });
+    f().store.audit(actor, "clickup.task.status", null, null, detail, util.nowMs());
+
+    const st = util.field(rv, "status");
+    var out: Jw = undefined;
+    out.init(a);
+    try out.obj();
+    try out.kBool("ok", true);
+    try out.kStr("id", util.str(rv, "id") orelse task_id);
+    try out.key("status");
+    try out.obj();
+    try out.kOptStr("name", util.str(st, "status") orelse status);
+    try out.kOptStr("color", util.str(st, "color"));
+    try out.kOptStr("type", util.str(st, "type"));
+    try out.end();
+    try out.end();
+    return server.respondJson(req, .ok, out.written());
+}
+
+test "clickup board helpers" {
+    try std.testing.expect(safeId("901114324898"));
+    try std.testing.expect(safeId("868k36f01"));
+    try std.testing.expect(!safeId(""));
+    try std.testing.expect(!safeId("../bad"));
+    try std.testing.expect(!safeId("a?b=1"));
+    // Multi-byte UTF-8 safe truncation ("é" is 2 bytes: 0xC3 0xA9)
+    const s = "a\xc3\xa9b";
+    try std.testing.expectEqualStrings("a", utf8Trunc(s, 2));
+    try std.testing.expectEqualStrings("a\xc3\xa9", utf8Trunc(s, 3));
 }
 
 test "clickup reference extraction" {

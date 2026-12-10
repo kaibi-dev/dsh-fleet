@@ -49,7 +49,7 @@ export const SHORTCUTS = [
 		[['/'], 'Search'],
 		[['N'], 'New session'],
 		[['C'], 'Focus the composer'],
-		[['G O', 'G I', 'G U', 'G R', 'G G', 'G M', 'G Y', 'G X', 'G C', 'G S'], 'Go to overview, inbox, usage, repos, Grok, Spotify, YouTube, X, cloud, settings'],
+		[['G O', 'G I', 'G U', 'G R', 'G P', 'G B', 'G G', 'G M', 'G Y', 'G X', 'G C', 'G S'], 'Go to overview, inbox, usage, repos, PRs, ClickUp board, Grok, Spotify, YouTube, X, cloud, settings'],
 	] },
 ]
 
@@ -231,7 +231,7 @@ export function handleKey(e, { mac, openNewSession }) {
 	const now = Date.now()
 	if (gPending && now - gPending < 1200) {
 		gPending = 0
-		const dest = { m: href.spotify(), y: href.youtube(), x: href.twitter(), u: href.usage(), r: href.repos(), i: href.inbox(), o: href.overview(), h: href.overview(), g: href.grok(), s: href.settings(), c: href.cloud() }[e.key]
+		const dest = { m: href.spotify(), y: href.youtube(), x: href.twitter(), u: href.usage(), r: href.repos(), p: href.prs(), b: href.clickup(), i: href.inbox(), o: href.overview(), h: href.overview(), g: href.grok(), s: href.settings(), c: href.cloud() }[e.key]
 		if (dest) { e.preventDefault(); navigate(dest) }
 		return
 	}

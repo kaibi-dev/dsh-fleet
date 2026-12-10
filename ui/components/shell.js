@@ -52,7 +52,9 @@ export function Sidebar({ route }) {
 	const mlistRef = useRef(null)
 	const repoState = useStore((s) => s.repos)
 	const ghState = useStore((s) => s.github)
-	const repoAttention = useMemo(() => buildRepos({ repos: repoState, github: ghState }).filter((r) => r.attention > 0).length, [repoState, ghState])
+	const builtRepos = useMemo(() => buildRepos({ repos: repoState, github: ghState }), [repoState, ghState])
+	const repoAttention = useMemo(() => builtRepos.filter((r) => r.attention > 0).length, [builtRepos])
+	const openPrCount = useMemo(() => builtRepos.reduce((n, r) => n + ((r.gh && r.gh.pulls && r.gh.pulls.length) || 0), 0), [builtRepos])
 	const byPath = useMemo(() => checkoutByPath({ repos: repoState, github: ghState }), [repoState, ghState])
 
 	return html`<nav class="sidebar" aria-label="Fleet">
@@ -69,6 +71,8 @@ export function Sidebar({ route }) {
 				<${NavItem} icon="activity" label="Overview" href=${href.overview()} active=${n === 'overview'} />
 				<${NavItem} icon="inbox" label="Inbox" href=${href.inbox()} active=${n === 'inbox'} badge=${pendingCount || null} badgeTone="warn" />
 				<${NavItem} icon="git" label="Repositories" href=${href.repos()} active=${n === 'repos' || n === 'repo'} badge=${repoAttention || null} badgeTone="info" />
+				<${NavItem} icon="fork" label="Pull requests" href=${href.prs()} active=${n === 'prs'} badge=${openPrCount || null} badgeTone="accent" />
+				<${NavItem} icon="kanban" label="ClickUp" href=${href.clickup()} active=${n === 'clickup'} />
 				<${NavItem} icon="bot" label="Grok Bot" href=${href.grok()} active=${n === 'grok'} badge=${grokUnread || grokActive || null} />
 				<${NavItem} icon="cloud" label="Cursor cloud" href=${href.cloud()} active=${n === 'cloud' || n === 'cloud-agent'} badge=${activeCloud || null} spin=${activeCloud > 0} />
 			</div>

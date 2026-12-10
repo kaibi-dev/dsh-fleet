@@ -605,7 +605,7 @@ fn pollRepo(a: Allocator, accounts: []const Account, r: *RepoRef, jw: *Jw, now: 
 
     // Open pull requests.
     try jw.key("pulls");
-    if (ghGet(a, chosen, try std.fmt.allocPrint(a, "{s}/pulls?state=open&per_page=30&sort=updated&direction=desc", .{base}), true)) |res| {
+    if (ghGet(a, chosen, try std.fmt.allocPrint(a, "{s}/pulls?state=open&per_page=100&sort=updated&direction=desc", .{base}), true)) |res| {
         if (res.status == 200) {
             const pv = std.json.parseFromSliceLeaky(Value, a, res.body, .{}) catch Value{ .array = .init(a) };
             try jw.arr();
@@ -615,12 +615,36 @@ fn pollRepo(a: Allocator, accounts: []const Account, r: *RepoRef, jw: *Jw, now: 
                 try jw.kOptStr("title", util.str(pr, "title"));
                 try jw.kBool("draft", util.boolean(pr, "draft") orelse false);
                 try jw.kOptStr("author", util.str(util.field(pr, "user"), "login"));
-                try jw.kOptStr("headRef", util.str(util.field(pr, "head"), "ref"));
-                try jw.kOptStr("headSha", util.str(util.field(pr, "head"), "sha"));
+                const head = util.field(pr, "head");
+                try jw.kOptStr("headRef", util.str(head, "ref"));
+                try jw.kOptStr("headSha", util.str(head, "sha"));
+                try jw.kOptStr("headRepo", util.str(util.field(head, "repo"), "full_name"));
                 try jw.kOptStr("baseRef", util.str(util.field(pr, "base"), "ref"));
                 try jw.kOptStr("createdAt", util.str(pr, "created_at"));
                 try jw.kOptStr("updatedAt", util.str(pr, "updated_at"));
                 try jw.kOptStr("htmlUrl", util.str(pr, "html_url"));
+                try jw.key("labels");
+                try jw.arr();
+                for (util.arr(pr, "labels") orelse &.{}) |lb| {
+                    const lname = util.str(lb, "name") orelse continue;
+                    try jw.obj();
+                    try jw.kStr("name", lname);
+                    try jw.kOptStr("color", util.str(lb, "color"));
+                    try jw.end();
+                }
+                try jw.endArr();
+                try jw.key("requestedReviewers");
+                try jw.arr();
+                for (util.arr(pr, "requested_reviewers") orelse &.{}) |rv| {
+                    if (util.str(rv, "login")) |login| try jw.str(login);
+                }
+                try jw.endArr();
+                try jw.key("assignees");
+                try jw.arr();
+                for (util.arr(pr, "assignees") orelse &.{}) |as| {
+                    if (util.str(as, "login")) |login| try jw.str(login);
+                }
+                try jw.endArr();
                 // The body carries ClickUp references (the same place ClickUp's integration looks).
                 if (util.str(pr, "body")) |body| try jw.kOptStr("body", body[0..@min(body.len, 4000)]);
                 try jw.end();

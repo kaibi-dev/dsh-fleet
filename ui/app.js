@@ -14,6 +14,8 @@ import { NewSessionDialog, openNewSession } from './components/newsession.js'
 import { GrokPage, GrokDispatch } from './components/grok.js'
 import { SettingsPage } from './components/settings.js'
 import { ReposPage, RepoPage } from './components/repos.js'
+import { PrsPage } from './components/prs.js'
+import { ClickupPage, ClickupTaskModal } from './components/clickup.js'
 import { CursorChatPage, CursorRunPage, CloudPage, CloudAgentPage } from './components/cursor.js'
 import { cx, skey, sessionTitle } from './lib/util.js'
 import { MachineTerminalPage } from './components/terminal-page.js'
@@ -41,6 +43,8 @@ function titleFor(route, st) {
 		case 'grok': { const a = (st.grokChat.doc && st.grokChat.doc.agents || []).find((x) => x.agentId === p.agentId); return a ? 'Grok · ' + a.name : 'Grok Bot' }
 		case 'repos': return 'Repositories'
 		case 'repo': return p.repoKey || 'Repository'
+		case 'prs': return 'Pull requests'
+		case 'clickup': return 'ClickUp'
 		case 'settings': return 'Settings'
 		case 'cloud': case 'cloud-agent': return 'Cursor cloud'
 		case 'machine': return (st.machines[p.machineId] && st.machines[p.machineId].label) || 'Machine'
@@ -65,6 +69,8 @@ function Main({ route }) {
 		case 'grok': return html`<${GrokPage} key=${p.agentId || 'all'} agentId=${p.agentId} />`
 		case 'repos': return html`<${ReposPage} />`
 		case 'repo': return html`<${RepoPage} key=${p.repoKey} repoKey=${p.repoKey} />`
+		case 'prs': return html`<${PrsPage} />`
+		case 'clickup': return html`<${ClickupPage} />`
 		case 'settings': return html`<${SettingsPage} tab=${p.tab} />`
 		case 'terminal': return html`<${MachineTerminalPage} key=${p.machineId} machineId=${p.machineId} />`
 		case 'machine': return html`<${MachinePage} key=${p.machineId} machineId=${p.machineId} />`
@@ -107,6 +113,7 @@ function ModalLayer({ modal, top }) {
 	else if (kind === 'grok-dispatch') body = html`<${GrokDispatch} ...${props} onClose=${closeModal} />`
 	else if (kind === 'handoff') body = html`<${HandoffDialog} ...${props} onClose=${closeModal} />`
 	else if (kind === 'delegate') body = html`<${DelegateDialog} ...${props} onClose=${closeModal} />`
+	else if (kind === 'clickup-task') { size = 'wide'; body = html`<${ClickupTaskModal} ...${props} onClose=${closeModal} />` }
 	else if (kind === 'model-picker') { size = 'tall'; body = html`<${ModelPicker} machineId=${props.machineId} sel=${props.sel} note=${props.note} onPick=${(sel) => selectModel(props.machineId, props.sessionId, sel)} onClose=${closeModal} />` }
 	else if (kind === 'confirm') {
 		size = 'sm'

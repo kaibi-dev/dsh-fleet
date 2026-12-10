@@ -115,7 +115,7 @@ export function ReposPage() {
 			<button class=${cx('stat', filter === 'all' && 'on')} onClick=${() => setFilter('all')}><span class="stat-v">${counts.total}</span><span class="stat-l">repositories</span></button>
 			<button class=${cx('stat', counts.attention > 0 && 'warn', filter === 'attention' && 'on')} onClick=${() => setFilter(filter === 'attention' ? 'all' : 'attention')}><span class="stat-v">${counts.attention}</span><span class="stat-l">with updates</span></button>
 			<button class=${cx('stat', filter === 'dirty' && 'on')} onClick=${() => setFilter(filter === 'dirty' ? 'all' : 'dirty')}><span class="stat-v">${counts.dirty}</span><span class="stat-l">uncommitted or unpushed</span></button>
-			<div class="stat accent"><span class="stat-v">${counts.prs}</span><span class="stat-l">open pull requests</span></div>
+			<a class="stat accent" href=${href.prs()} title="Open Pull Requests view"><span class="stat-v">${counts.prs}</span><span class="stat-l">open pull requests</span></a>
 		</div>
 
 		<div class="row"><input class="input sm" type="search" placeholder="Filter by repository, path or branch…" value=${q} onInput=${(e) => setQ(e.currentTarget.value)} /></div>

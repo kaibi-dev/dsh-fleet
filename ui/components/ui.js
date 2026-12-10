@@ -105,6 +105,7 @@ const ICONS = {
 	template: P('M4 5h16|M4 12h10|M4 19h14'),
 	swap: P('m16 3 4 4-4 4|M20 7H4|m8 21-4-4 4-4|M4 17h16'),
 	calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/>' + P('M16 2v4|M8 2v4|M3 10h18'),
+	kanban: '<rect x="3" y="3" width="5" height="18" rx="1"/><rect x="10" y="3" width="5" height="11" rx="1"/><rect x="17" y="3" width="4" height="15" rx="1"/>',
 	providerDsh: '<circle cx="12" cy="12" r="9"/>' + P('M8 14s1.5 2 4 2 4-2 4-2|M9 9h.01|M15 9h.01'),
 	providerAntigravity: P('M12 2 19 21 12 16 5 21 12 2z'),
 	providerCodex: '<polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/>' + P('M12 8v8|M8 12h8'),

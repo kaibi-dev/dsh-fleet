@@ -22,6 +22,8 @@ export function parseRoute(hash) {
 	}
 	if (p[0] === 'grok') return { name: 'grok', params: p[1] ? { agentId: p[1] } : {} }
 	if (p[0] === 'repos') return p[1] ? { name: 'repo', params: { repoKey: p.slice(1).join('/') } } : { name: 'repos', params: {} }
+	if (p[0] === 'prs') return { name: 'prs', params: {} }
+	if (p[0] === 'clickup') return { name: 'clickup', params: {} }
 	if (p[0] === 'settings') return { name: 'settings', params: { tab: p[1] || 'machines' } }
 	if (p[0] === 'cursor' && p[1] === 'cloud') return p[2] ? { name: 'cloud-agent', params: { agentId: p[2] } } : { name: 'cloud', params: {} }
 	if (p[0] === 'm' && p[1]) {
@@ -54,6 +56,8 @@ export const href = {
 	grokChat: (id) => '#/grok/' + e(id),
 	repos: () => '#/repos',
 	repo: (key) => '#/repos/' + String(key).split('/').map(e).join('/'),
+	prs: () => '#/prs',
+	clickup: () => '#/clickup',
 	settings: (tab) => '#/settings' + (tab ? '/' + tab : ''),
 	machine: (m) => '#/m/' + e(m),
 	session: (m, s) => '#/m/' + e(m) + '/s/' + e(s),
