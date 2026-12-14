@@ -473,14 +473,180 @@ export const CURSOR_STREAMS = { 'cursor/run': cursorRun }
 
 const HREG = (globalThis.__dshFleetHarnesses ??= {
 	procs: new Map(),      // runId -> { child, driver, instanceId, threadId, answer?, cancel? }
-	auths: new Map(),      // authId -> { child, url, status, output, instanceId, createdAt }
+	auths: new Map(),      // authId -> { child, url, deviceCode?, mode?, status, output, instanceId, createdAt }
 	modelsCache: new Map(),// instanceId -> { at, items }
 	quotaState: new Map(), // instanceId -> { limited, resetAt, reason, updatedAt, windowPct, weeklyPct }
 })
+HREG.wslCache ??= new Map()       // key -> { at, info }
+HREG.wslDistrosCache ??= null     // { at, items }
 
 const fleetDir = () => join(process.env.DSH_HOME || join(HOME, '.dsh'), 'fleet')
 const providersPath = () => join(fleetDir(), 'providers.json')
 const managedAgyRoot = () => join(fleetDir(), 'managed', 'antigravity')
+const managedCodexRoot = () => join(fleetDir(), 'managed', 'codex')
+
+const CODEX_NPM_REGISTRY = 'https://registry.npmjs.org/@openai/codex'
+const CODEX_TARGET_TRIPLES = {
+	'linux-x64': 'x86_64-unknown-linux-musl',
+	'linux-arm64': 'aarch64-unknown-linux-musl',
+	'darwin-x64': 'x86_64-apple-darwin',
+	'darwin-arm64': 'aarch64-apple-darwin',
+	'win32-x64': 'x86_64-pc-windows-msvc',
+	'win32-arm64': 'aarch64-pc-windows-msvc',
+}
+
+export function codexNpmTarget(p = platform(), a = arch()) {
+	const tag = p + '-' + a
+	const triple = CODEX_TARGET_TRIPLES[tag]
+	if (!triple) return null
+	return { tag, triple, execName: p === 'win32' ? 'codex.exe' : 'codex' }
+}
+
+export function parseCodexDeviceCode(text) {
+	const s = stripAnsi(String(text || ''))
+	const after = /one-time code[^\n]*\n\s*([A-Z0-9]{4,6}-[A-Z0-9]{4,6})/i.exec(s)
+	if (after) return after[1].toUpperCase()
+	const m = /\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/.exec(s)
+	return m ? m[1].toUpperCase() : null
+}
+
+export function normalizeCodexCwd(p) {
+	if (!p || typeof p !== 'string') return null
+	let s = p.trim()
+	if (!s) return null
+	if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8)
+	else if (s.startsWith('\\\\?\\')) s = s.slice(4)
+	return s
+}
+
+export function winToWslPath(p) {
+	const s = normalizeCodexCwd(p) || ''
+	if (!s) return ''
+	if (s.startsWith('/')) return s
+	// \\wsl.localhost\<distro>\home\user\... or \\wsl$\<distro>\...
+	const unc = /^\\\\(?:wsl\.localhost|wsl\$)\\[^\\]+(.*)$/i.exec(s)
+	if (unc) return (unc[1] || '/').replace(/\\/g, '/') || '/'
+	// Drive letter path C:\foo\bar -> /mnt/c/foo/bar
+	const drv = /^([A-Za-z]):[\\/]?(.*)$/.exec(s)
+	if (drv) {
+		const rest = drv[2].replace(/\\/g, '/').replace(/^\/+/, '')
+		return '/mnt/' + drv[1].toLowerCase() + (rest ? '/' + rest : '')
+	}
+	return s.replace(/\\/g, '/')
+}
+
+export function buildCodexExecArgs({ threadId, model, effort, permissionMode } = {}) {
+	const perm = permissionMode || 'workspace-write'
+	const isResume = !!threadId
+	const argv = isResume
+		? ['exec', 'resume', '--json', '--skip-git-repo-check']
+		: ['exec', '--json', '--skip-git-repo-check']
+	if (model) argv.push('--model', String(model))
+	if (effort) argv.push('-c', 'model_reasoning_effort=' + JSON.stringify(String(effort)))
+	if (perm === 'full-access') {
+		argv.push('--dangerously-bypass-approvals-and-sandbox')
+	} else if (perm === 'read-only') {
+		if (isResume) argv.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"')
+		else argv.push('--sandbox', 'read-only', '-c', 'approval_policy="never"')
+	} else {
+		if (isResume) argv.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"')
+		else argv.push('--sandbox', 'workspace-write', '-c', 'approval_policy="never"')
+	}
+	if (isResume) argv.push(String(threadId), '-')
+	else argv.push('-')
+	return argv
+}
+
+function isWslCodex(inst) {
+	return platform() === 'win32' && inst?.driver === 'codex' && typeof inst?.wslDistro === 'string' && inst.wslDistro.trim().length > 0
+}
+
+function wslDistroArgs(distro) {
+	const d = String(distro || '').trim()
+	if (!d || d === 'default' || d === '*') return []
+	return ['-d', d]
+}
+
+function wslExe() {
+	const sys = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe')
+	return existsSync(sys) ? sys : 'wsl.exe'
+}
+
+async function listWslDistros(force = false) {
+	if (platform() !== 'win32') return []
+	if (!force && HREG.wslDistrosCache && Date.now() - HREG.wslDistrosCache.at < 60_000) return HREG.wslDistrosCache.items
+	const r = await runCaptureEnv(wslExe(), ['-l', '-q'], { ...process.env, WSL_UTF8: '1' }, 5000)
+	const items = []
+	if (r.code === 0) {
+		const cleaned = (r.stdout || '').replace(/\u0000/g, '')
+		for (const raw of cleaned.split(/\r?\n/)) {
+			const name = raw.replace(/^\*?\s*/, '').trim()
+			if (!name || /^docker-desktop/i.test(name)) continue
+			items.push(name)
+		}
+	}
+	HREG.wslDistrosCache = { at: Date.now(), items }
+	return items
+}
+
+async function probeWslCodex(inst, force = false) {
+	if (!isWslCodex(inst)) return null
+	const distro = inst.wslDistro.trim()
+	const key = distro + '|' + (inst.binaryPath || '') + '|' + (inst.dataDir || '')
+	const cached = HREG.wslCache.get(key)
+	if (!force && cached && Date.now() - cached.at < 30_000) return cached.info
+	const script = [
+		'export PATH="$HOME/.dsh-fleet/managed/codex/current/bin:$HOME/.local/bin:$HOME/.codex/packages/standalone/current/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"',
+		'BIN=""',
+		'if [ -n "$FLEET_CUSTOM_BIN" ] && [ -x "$FLEET_CUSTOM_BIN" ]; then BIN="$FLEET_CUSTOM_BIN"; SRC="override"',
+		'elif [ -x "$HOME/.dsh-fleet/managed/codex/current/bin/codex" ]; then BIN="$HOME/.dsh-fleet/managed/codex/current/bin/codex"; SRC="managed"',
+		'else BIN="$(command -v codex 2>/dev/null || true)"; SRC="path"; fi',
+		'VER=""',
+		'if [ -n "$BIN" ]; then VER="$("$BIN" --version 2>&1 | head -n 1)"; fi',
+		'CH="${FLEET_CODEX_HOME:-$HOME/.codex}"',
+		'case "$CH" in "~/"*) CH="$HOME/${CH#~/}" ;; "~") CH="$HOME" ;; esac',
+		'CHWIN="$(wslpath -w "$CH" 2>/dev/null || true)"',
+		'printf "DISTRO=%s\\nHOME=%s\\nBIN=%s\\nSRC=%s\\nVER=%s\\nCH=%s\\nCHWIN=%s\\n" "$WSL_DISTRO_NAME" "$HOME" "$BIN" "$SRC" "$VER" "$CH" "$CHWIN"',
+	].join('\n')
+	const env = { ...process.env, WSL_UTF8: '1' }
+	const passEnv = []
+	if (inst.binaryPath) { env.FLEET_CUSTOM_BIN = inst.binaryPath; passEnv.push('FLEET_CUSTOM_BIN') }
+	if (inst.dataDir) { env.FLEET_CODEX_HOME = inst.dataDir; passEnv.push('FLEET_CODEX_HOME') }
+	if (passEnv.length) env.WSLENV = (env.WSLENV ? env.WSLENV + ':' : '') + passEnv.join(':')
+	const r = await runCaptureEnv(wslExe(), [...wslDistroArgs(distro), '--', 'sh', '-c', script], env, 8000)
+	const info = { ok: r.code === 0, distro: distro === 'default' ? '' : distro, home: '', bin: null, source: null, version: null, codexHome: '', codexHomeWin: '' }
+	if (r.code === 0) {
+		for (const line of stripAnsi(r.stdout).replace(/\u0000/g, '').split(/\r?\n/)) {
+			const i = line.indexOf('=')
+			if (i <= 0) continue
+			const k = line.slice(0, i), v = line.slice(i + 1).trim()
+			if (k === 'DISTRO' && v) info.distro = v
+			else if (k === 'HOME') info.home = v
+			else if (k === 'BIN' && v) info.bin = v
+			else if (k === 'SRC' && v) info.source = v
+			else if (k === 'VER' && v) info.version = v.slice(0, 60)
+			else if (k === 'CH') info.codexHome = v
+			else if (k === 'CHWIN') info.codexHomeWin = v
+		}
+	}
+	HREG.wslCache.set(key, { at: Date.now(), info })
+	return info
+}
+
+function cachedWslCodexInfo(inst) {
+	if (!isWslCodex(inst)) return null
+	const key = inst.wslDistro.trim() + '|' + (inst.binaryPath || '') + '|' + (inst.dataDir || '')
+	return HREG.wslCache.get(key)?.info || null
+}
+
+function codexHomeDir(inst) {
+	if (isWslCodex(inst)) {
+		const w = cachedWslCodexInfo(inst)
+		if (w?.codexHomeWin) return w.codexHomeWin
+		return ''
+	}
+	return expandHome(inst?.dataDir) || join(HOME, '.codex')
+}
 
 const AGY_MANIFEST_BASE = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests'
 const AGY_STRIP_ENV = new Set([
@@ -523,11 +689,21 @@ function findManagedAgy() {
 	return null
 }
 
+function findManagedCodex() {
+	try {
+		const active = JSON.parse(readFileSync(join(managedCodexRoot(), 'active.json'), 'utf8'))
+		if (active && active.bin && existsSync(active.bin)) {
+			return { bin: active.bin, version: active.version || null, vendorPathDir: active.vendorPathDir || null, source: 'managed' }
+		}
+	} catch {}
+	return null
+}
+
 function findBinaryOnPath(names, extraDirs = []) {
 	const dirs = [...(process.env.PATH ?? '').split(delimiter).filter(Boolean), join(HOME, '.local', 'bin'), join(HOME, '.local', 'nodejs', 'bin'), ...extraDirs]
 	if (platform() === 'darwin') dirs.push('/opt/homebrew/bin', '/usr/local/bin')
 	if (platform() === 'win32') {
-		if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, 'Programs', 'antigravity'), join(process.env.LOCALAPPDATA, 'npm'))
+		if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, 'Programs', 'antigravity'), join(process.env.LOCALAPPDATA, 'npm'), join(process.env.LOCALAPPDATA, 'pnpm'))
 		if (process.env.APPDATA) dirs.push(join(process.env.APPDATA, 'npm'))
 		dirs.push(join(HOME, '.local', 'bin'), join(HOME, 'scoop', 'shims'))
 	}
@@ -538,6 +714,60 @@ function findBinaryOnPath(names, extraDirs = []) {
 		try { if (existsSync(p) && statSync(p).isFile()) return p } catch {}
 	}
 	return null
+}
+
+/** Locate Codex CLI across standalone packages, Codex Desktop bundles, package managers, and PATH. */
+function findCodexBinary() {
+	const win = platform() === 'win32'
+	const names = win ? ['codex.exe', 'codex.cmd', 'codex.ps1'] : ['codex']
+	const extra = [
+		join(HOME, '.codex', 'packages', 'standalone', 'current', 'bin'),
+		join(HOME, '.bun', 'bin'),
+		join(HOME, '.cargo', 'bin'),
+		join(HOME, '.npm-global', 'bin'),
+	]
+	if (platform() === 'darwin') {
+		extra.push('/Applications/Codex.app/Contents/Resources', join(HOME, 'Applications', 'Codex.app', 'Contents', 'Resources'))
+	}
+	if (win) {
+		const la = process.env.LOCALAPPDATA || ''
+		if (la) {
+			extra.push(
+				join(la, 'Programs', 'OpenAI', 'Codex', 'bin'),
+				join(la, 'Programs', 'OpenAI', 'Codex', 'resources'),
+				join(la, 'Programs', 'OpenAI', 'Codex'),
+				join(la, 'Programs', 'Codex', 'resources'),
+			)
+		}
+		// Prefer official standalone / PATH / user installs first.
+		const direct = findBinaryOnPath(names, extra)
+		if (direct) return direct
+		// Check Codex Desktop MSIX packages under Program Files\WindowsApps (newest first).
+		const pf = process.env.ProgramFiles || 'C:\\Program Files'
+		try {
+			const wa = join(pf, 'WindowsApps')
+			if (existsSync(wa)) {
+				const pkgs = readdirSync(wa).filter((n) => /^OpenAI\.Codex_/i.test(n)).sort().reverse()
+				for (const pkg of pkgs) {
+					for (const rel of [
+						join('app', 'resources', 'codex.exe'),
+						join('app', 'resources', 'native', 'codex.exe'),
+						join('app', 'resources', 'app.asar.unpacked', 'codex.exe'),
+					]) {
+						const p = join(wa, pkg, rel)
+						try { if (existsSync(p) && statSync(p).isFile()) return p } catch {}
+					}
+				}
+			}
+		} catch {}
+		// Finally check MSIX App Execution Alias (reparse point where statSync.isFile may throw).
+		if (la) {
+			const alias = join(la, 'Microsoft', 'WindowsApps', 'codex.exe')
+			try { if (existsSync(alias)) return alias } catch {}
+		}
+		return null
+	}
+	return findBinaryOnPath(names, extra)
 }
 
 export function resolveHarnessBinary(driver, customPath) {
@@ -554,7 +784,9 @@ export function resolveHarnessBinary(driver, customPath) {
 		return null
 	}
 	if (driver === 'codex') {
-		const b = findBinaryOnPath(win ? ['codex.exe', 'codex.cmd'] : ['codex'])
+		const mg = findManagedCodex()
+		if (mg) return mg
+		const b = findCodexBinary()
 		return b ? { bin: b, source: 'path' } : null
 	}
 	if (driver === 'claude') {
@@ -611,7 +843,7 @@ function sanitizeInstance(inst) {
 
 function capabilitiesFor(driver) {
 	if (driver === 'antigravity') return { steer: false, fork: false, compact: true, planMode: true, approvals: true, questions: true, subagents: true, quotaProbe: true, managedInstall: true, permissions: ['plan', 'auto', 'accept-edits', 'full-access'] }
-	if (driver === 'codex') return { steer: false, fork: true, compact: false, planMode: false, approvals: false, questions: false, subagents: true, quotaProbe: true, managedInstall: false, permissions: ['read-only', 'workspace-write', 'full-access'] }
+	if (driver === 'codex') return { steer: false, fork: true, compact: false, planMode: false, approvals: false, questions: false, subagents: true, quotaProbe: true, managedInstall: true, permissions: ['read-only', 'workspace-write', 'full-access'] }
 	if (driver === 'claude') return { steer: false, fork: false, compact: true, planMode: true, approvals: false, questions: false, subagents: true, quotaProbe: true, managedInstall: false, permissions: ['plan', 'default', 'accept-edits', 'full-access'] }
 	if (driver === 'cursor') return { steer: false, fork: false, compact: false, planMode: true, approvals: false, questions: false, subagents: false, quotaProbe: false, managedInstall: false, permissions: ['ask', 'plan', 'default', 'full-access'] }
 	return { steer: false, fork: false, compact: false, planMode: false, approvals: true, questions: false, subagents: false, quotaProbe: false, managedInstall: false, permissions: ['default', 'full-access'] }
@@ -628,6 +860,14 @@ function agyHomeOf(inst) {
 	return join(HOME, '.gemini')
 }
 
+function agyTokenPathOf(dir) {
+	const p1 = join(dir, 'antigravity-cli', 'antigravity-oauth-token')
+	if (existsSync(p1)) return p1
+	const p2 = join(dir, 'antigravity-oauth-token')
+	if (existsSync(p2)) return p2
+	return null
+}
+
 function buildInstanceEnv(inst) {
 	const env = {}
 	for (const [k, v] of Object.entries(process.env)) {
@@ -638,14 +878,14 @@ function buildInstanceEnv(inst) {
 	env.NO_OPEN_BROWSER = '1'
 	if (inst.driver === 'antigravity') {
 		env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
-		env.AGY_ACP_FORCE_FILE_STORAGE = '1'
 		env.PYTHONUNBUFFERED = '1'
 		const gHome = agyHomeOf(inst)
-		const hasFileTok = existsSync(join(gHome, 'antigravity-cli', 'antigravity-oauth-token')) || existsSync(join(gHome, 'antigravity-oauth-token'))
-		// Use file-backed OAuth (via SSH_CONNECTION) for isolated plans or when a file token exists;
-		// leave agy-default free to use macOS Keychain / native login when no file token exists.
-		const isolated = !!(inst.dataDir && String(inst.dataDir).trim()) || (inst.id && inst.id !== 'agy-default')
-		if ((!inst.authMethod || inst.authMethod === 'google' || inst.authMethod === 'enterprise') && (isolated || hasFileTok)) {
+		const hasFileTok = !!agyTokenPathOf(gHome)
+		// Only force file-backed OAuth when a file token actually exists for this instance;
+		// leaving both flags unset lets native OS Keychain / Credential Manager login work
+		// (e.g. macOS agy-default or Windows native login).
+		if ((!inst.authMethod || inst.authMethod === 'google' || inst.authMethod === 'enterprise') && hasFileTok) {
+			env.AGY_ACP_FORCE_FILE_STORAGE = '1'
 			env.SSH_CONNECTION = process.env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0'
 		}
 		env.GEMINI_HOME = gHome
@@ -661,7 +901,13 @@ function buildInstanceEnv(inst) {
 			if (inst.gcpLocation) env.GOOGLE_CLOUD_LOCATION = inst.gcpLocation
 		}
 	} else if (inst.driver === 'codex') {
-		if (inst.dataDir) env.CODEX_HOME = expandHome(inst.dataDir)
+		if (!isWslCodex(inst)) {
+			if (inst.dataDir) env.CODEX_HOME = expandHome(inst.dataDir)
+			const mg = !inst.binaryPath ? findManagedCodex() : null
+			if (mg?.vendorPathDir && existsSync(mg.vendorPathDir)) {
+				env.PATH = mg.vendorPathDir + delimiter + (env.PATH || '')
+			}
+		}
 		if (inst.apiKey) env.OPENAI_API_KEY = inst.apiKey
 	} else if (inst.driver === 'claude') {
 		// Isolate with CLAUDE_CONFIG_DIR only — never override HOME so OS keychains stay intact.
@@ -698,27 +944,170 @@ function runCaptureEnv(bin, args, env, timeoutMs = 12000) {
 	})
 }
 
-async function probeModels(inst, bin, env) {
+export function parseCodexModelsCache(raw) {
+	try {
+		const j = typeof raw === 'string' ? JSON.parse(raw) : raw
+		const arr = Array.isArray(j) ? j : (Array.isArray(j?.models) ? j.models : (Array.isArray(j?.data) ? j.data : []))
+		const out = []
+		const seen = new Set()
+		for (const m of arr) {
+			if (!m || typeof m !== 'object') continue
+			if (m.hidden === true || m.visibility === 'hide' || m.supported_in_api === false) continue
+			const id = String(m.slug || m.id || m.model || '').trim()
+			if (!id || seen.has(id)) continue
+			seen.add(id)
+			const rawEff = Array.isArray(m.supportedReasoningEfforts)
+				? m.supportedReasoningEfforts
+				: (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [])
+			const efforts = rawEff
+				.map((e) => (typeof e === 'string' ? e : (e?.reasoningEffort || e?.effort || '')))
+				.filter(Boolean)
+			const defaultEffort = String(m.defaultReasoningEffort || m.default_reasoning_level || '').trim()
+			const description = typeof m.description === 'string' ? m.description.trim() : ''
+			const item = { id, name: String(m.displayName || m.display_name || m.name || id).trim() }
+			if (description) item.description = description
+			if (efforts.length) item.efforts = efforts
+			if (defaultEffort) item.defaultEffort = defaultEffort
+			if (m.isDefault === true) item.isDefault = true
+			out.push(item)
+		}
+		return out
+	} catch { return [] }
+}
+
+/** Query live account models (with reasoning efforts & descriptions) via `codex app-server` JSON-RPC. */
+function probeCodexAppServerModels(inst, bin, env, timeoutMs = 10_000) {
+	return new Promise((resolve) => {
+		let spawnBin = bin
+		let spawnArgs = ['app-server']
+		const spawnEnv = { ...env }
+		if (isWslCodex(inst)) {
+			const wslEnv = ['NO_COLOR=1', 'NO_OPEN_BROWSER=1']
+			if (inst.dataDir) wslEnv.push('CODEX_HOME=' + inst.dataDir)
+			if (inst.apiKey) wslEnv.push('OPENAI_API_KEY=' + inst.apiKey)
+			spawnBin = wslExe()
+			spawnArgs = [...wslDistroArgs(inst.wslDistro), '--', 'env', ...wslEnv, bin, 'app-server']
+			spawnEnv.WSL_UTF8 = '1'
+		}
+		let settled = false
+		const finish = (items) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			try { child.kill(platform() === 'win32' ? undefined : 'SIGTERM') } catch {}
+			resolve(items)
+		}
+		let child
+		try {
+			child = spawn(spawnBin, spawnArgs, { env: spawnEnv, windowsHide: true, shell: platform() === 'win32' && /\.(cmd|ps1)$/i.test(spawnBin), stdio: ['pipe', 'pipe', 'ignore'] })
+		} catch { return resolve([]) }
+		const timer = setTimeout(() => finish([]), timeoutMs)
+		let buf = ''
+		child.stdout.setEncoding('utf8')
+		child.stdout.on('data', (d) => {
+			buf += d
+			let nl
+			while ((nl = buf.indexOf('\n')) >= 0) {
+				const line = buf.slice(0, nl).trim()
+				buf = buf.slice(nl + 1)
+				if (!line) continue
+				let msg
+				try { msg = JSON.parse(line) } catch { continue }
+				if (msg.id === 1 && !msg.error) {
+					try {
+						child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n')
+						child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: { limit: 100, includeHidden: false } }) + '\n')
+					} catch { finish([]) }
+				} else if (msg.id === 2) {
+					const items = msg.result ? parseCodexModelsCache(msg.result) : []
+					finish(items)
+					return
+				}
+			}
+		})
+		child.on('error', () => finish([]))
+		child.on('close', () => finish([]))
+		try {
+			child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'dsh-fleet', version: '0.9.11' } } }) + '\n')
+		} catch { finish([]) }
+	})
+}
+
+export function parseCodexAuthHint(raw) {
+	try {
+		const j = typeof raw === 'string' ? JSON.parse(raw) : raw
+		if (!j || typeof j !== 'object') return { loggedIn: false, accountHint: null }
+		if (typeof j.OPENAI_API_KEY === 'string' && j.OPENAI_API_KEY.trim()) return { loggedIn: true, accountHint: 'API key' }
+		let email = j?.tokens?.id_token_claims?.email || j?.email || null
+		let plan = null
+		const idTok = j?.tokens?.id_token
+		if (typeof idTok === 'string' && idTok.includes('.')) {
+			try {
+				const b64 = idTok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+				const claims = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'))
+				if (!email && typeof claims?.email === 'string') email = claims.email
+				const authObj = claims?.['https://api.openai.com/auth']
+				if (typeof authObj?.chatgpt_plan_type === 'string' && authObj.chatgpt_plan_type) plan = authObj.chatgpt_plan_type
+			} catch {}
+		}
+		if (email) return { loggedIn: true, accountHint: plan ? `${email} (${plan})` : email }
+		if (j?.tokens?.access_token || j?.tokens?.refresh_token || j?.auth_mode) return { loggedIn: true, accountHint: plan ? `ChatGPT (${plan})` : 'ChatGPT login' }
+		return { loggedIn: false, accountHint: null }
+	} catch { return { loggedIn: false, accountHint: null } }
+}
+
+const CODEX_FALLBACK_MODELS = [
+	{ id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+	{ id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+	{ id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+	{ id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+]
+
+async function probeModels(inst, bin, env, { force = false, version = null } = {}) {
 	const cached = HREG.modelsCache.get(inst.id)
-	if (cached && Date.now() - cached.at < 10 * 60_000) return cached.items
+	if (!force && cached && Date.now() - cached.at < 10 * 60_000) return cached.items
 	let items = []
 	if (inst.driver === 'antigravity' && bin) {
 		// Windows single-file agy.exe unpacks on first run; allow 45s.
-		const r = await runCaptureEnv(bin, ['models'], env, platform() === 'win32' ? 45_000 : 18_000)
-		for (const line of stripAnsi(r.stdout).split(/\r?\n/)) {
-			const m = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line.trim())
-			if (m) items.push({ id: m[1].trim(), name: m[2].trim() })
-		}
+		const restoreAgy = swapAgyAuth(inst)
+		try {
+			const r = await runCaptureEnv(bin, ['models'], env, platform() === 'win32' ? 45_000 : 18_000)
+			for (const line of stripAnsi(r.stdout).split(/\r?\n/)) {
+				const m = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line.trim())
+				if (m) items.push({ id: m[1].trim(), name: m[2].trim() })
+			}
+		} finally { restoreAgy() }
 	} else if (inst.driver === 'codex') {
-		items = [
-			{ id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex' },
-			{ id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
-			{ id: 'o4-mini', name: 'o4-mini' },
-		]
+		const cdir = codexHomeDir(inst)
+		const cachePath = cdir ? join(cdir, 'models_cache.json') : ''
+		let cacheRaw = null
+		let cacheStale = true
+		if (cachePath && existsSync(cachePath)) {
+			try {
+				cacheRaw = readFileSync(cachePath, 'utf8')
+				const parsed = JSON.parse(cacheRaw)
+				const st = statSync(cachePath)
+				const ageMs = Date.now() - st.mtimeMs
+				const binVer = version ? (/\d+\.\d+\.\d+/.exec(version)?.[0] || '') : ''
+				const verMismatch = !!(binVer && parsed?.client_version && parsed.client_version !== binVer)
+				cacheStale = ageMs > 6 * 3600_000 || verMismatch
+			} catch {}
+		}
+		const auth = checkAuthPresence(inst)
+		if (bin && auth.loggedIn && (force || !cacheRaw || cacheStale)) {
+			const restoreCodex = swapCodexShadowAuth(inst)
+			try {
+				items = await probeCodexAppServerModels(inst, bin, env, 12_000)
+			} finally { restoreCodex() }
+		}
+		if (!items.length && cacheRaw) {
+			items = parseCodexModelsCache(cacheRaw)
+		}
+		if (!items.length) items = [...CODEX_FALLBACK_MODELS]
 	} else if (inst.driver === 'claude') {
 		items = [
-			{ id: 'claude-opus-4-6', name: 'Claude Opus' },
-			{ id: 'claude-sonnet-4-6', name: 'Claude Sonnet' },
+			{ id: 'claude-opus-4-6', name: 'Claude Opus', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' },
+			{ id: 'claude-sonnet-4-6', name: 'Claude Sonnet', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' },
 			{ id: 'claude-haiku-4-5', name: 'Claude Haiku' },
 		]
 	} else if (inst.driver === 'cursor') {
@@ -737,14 +1126,11 @@ function checkAuthPresence(inst) {
 		return { loggedIn: tok, accountHint: tok ? 'Google OAuth' : null }
 	}
 	if (inst.driver === 'codex') {
-		const dir = expandHome(inst.shadowHome || inst.dataDir) || join(HOME, '.codex')
+		const dir = isWslCodex(inst) ? codexHomeDir(inst) : (expandHome(inst.shadowHome || inst.dataDir) || join(HOME, '.codex'))
+		if (!dir) return { loggedIn: false, accountHint: null }
 		const authPath = join(dir, 'auth.json')
 		if (existsSync(authPath)) {
-			try {
-				const j = JSON.parse(readFileSync(authPath, 'utf8'))
-				const email = j?.tokens?.id_token_claims?.email || j?.email || null
-				return { loggedIn: true, accountHint: email || 'Codex auth.json' }
-			} catch { return { loggedIn: true, accountHint: 'Codex auth' } }
+			try { return parseCodexAuthHint(readFileSync(authPath, 'utf8')) } catch { return { loggedIn: true, accountHint: 'Codex auth' } }
 		}
 		return { loggedIn: false, accountHint: null }
 	}
@@ -759,19 +1145,31 @@ function checkAuthPresence(inst) {
 
 async function harnessInstances({ includeModels = false } = {}) {
 	const list = loadInstances()
+	const wslDistros = platform() === 'win32' ? await listWslDistros(includeModels) : []
 	const out = []
 	for (const inst of list) {
-		const resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
 		const env = buildInstanceEnv(inst)
+		let resolved = null
 		let version = null
-		if (resolved?.bin) {
-			const vr = await runCaptureEnv(resolved.bin, ['--version'], env, 5000)
-			if (vr.code === 0) version = stripAnsi(vr.stdout || vr.stderr).trim().split(/\r?\n/)[0]?.slice(0, 60) || null
+		let wslResolvedDistro = null
+		if (isWslCodex(inst)) {
+			const w = await probeWslCodex(inst, includeModels)
+			if (w?.bin) {
+				resolved = { bin: w.bin, source: w.source || 'path' }
+				version = w.version || null
+			}
+			wslResolvedDistro = w?.distro || inst.wslDistro
+		} else {
+			resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
+			if (resolved?.bin) {
+				const vr = await runCaptureEnv(resolved.bin, ['--version'], env, 5000)
+				if (vr.code === 0) version = stripAnsi(vr.stdout || vr.stderr).trim().split(/\r?\n/)[0]?.slice(0, 60) || null
+			}
 		}
 		const auth = checkAuthPresence(inst)
 		const quota = HREG.quotaState.get(inst.id) || null
 		const activeQuota = quota && quota.resetAt && quota.resetAt <= Date.now() ? null : quota
-		const models = includeModels && resolved?.bin ? await probeModels(inst, resolved.bin, env) : (HREG.modelsCache.get(inst.id)?.items || [])
+		const models = includeModels && resolved?.bin ? await probeModels(inst, resolved.bin, env, { version }) : (HREG.modelsCache.get(inst.id)?.items || [])
 		const loggedIn = auth.loggedIn || (inst.driver === 'antigravity' && models.length > 0)
 		const accountHint = auth.accountHint || (inst.driver === 'antigravity' && models.length > 0 ? 'Signed in (OS keyring)' : null)
 		out.push({
@@ -779,6 +1177,7 @@ async function harnessInstances({ includeModels = false } = {}) {
 			installed: !!resolved,
 			binary: resolved?.bin || null,
 			binarySource: resolved?.source || null,
+			...(wslResolvedDistro ? { wslResolvedDistro } : {}),
 			version,
 			loggedIn,
 			accountHint,
@@ -788,7 +1187,18 @@ async function harnessInstances({ includeModels = false } = {}) {
 		})
 	}
 	const managedAgy = findManagedAgy()
-	return { items: out, managedAntigravity: managedAgy, target: agyCliTarget() }
+	const managedCodex = findManagedCodex()
+	const winCodexLoggedIn = platform() === 'win32' && existsSync(join(HOME, '.codex', 'auth.json'))
+	return {
+		items: out,
+		managedAntigravity: managedAgy,
+		managedCodex,
+		wslDistros,
+		winCodexLoggedIn,
+		platform: platform(),
+		target: agyCliTarget(),
+		codexTarget: codexNpmTarget()?.tag || null,
+	}
 }
 
 function harnessSaveInstance(args) {
@@ -798,6 +1208,7 @@ function harnessSaveInstance(args) {
 	const id = typeof raw.id === 'string' && /^[a-zA-Z0-9._-]{2,64}$/.test(raw.id.trim()) ? raw.id.trim() : driver + '-' + Math.random().toString(36).slice(2, 8)
 	const list = loadInstances()
 	const prev = list.find((x) => x.id === id) || {}
+	const defaultPerm = driver === 'codex' ? 'workspace-write' : driver === 'antigravity' ? 'auto' : 'default'
 	const next = {
 		id,
 		driver,
@@ -805,22 +1216,26 @@ function harnessSaveInstance(args) {
 		binaryPath: typeof raw.binaryPath === 'string' ? raw.binaryPath.trim() : (prev.binaryPath || ''),
 		dataDir: typeof raw.dataDir === 'string' ? raw.dataDir.trim() : (prev.dataDir || ''),
 		shadowHome: typeof raw.shadowHome === 'string' ? raw.shadowHome.trim() : (prev.shadowHome || ''),
+		wslDistro: driver === 'codex' && typeof raw.wslDistro === 'string' ? raw.wslDistro.trim() : (driver === 'codex' ? (prev.wslDistro || '') : ''),
 		authMethod: typeof raw.authMethod === 'string' ? raw.authMethod.trim() : (prev.authMethod || (driver === 'antigravity' ? 'google' : '')),
 		gcpProject: typeof raw.gcpProject === 'string' ? raw.gcpProject.trim() : (prev.gcpProject || ''),
 		gcpLocation: typeof raw.gcpLocation === 'string' ? raw.gcpLocation.trim() : (prev.gcpLocation || ''),
 		defaultModel: typeof raw.defaultModel === 'string' ? raw.defaultModel.trim() : (prev.defaultModel || ''),
-		permissionMode: typeof raw.permissionMode === 'string' ? raw.permissionMode.trim() : (prev.permissionMode || 'auto'),
+		permissionMode: typeof raw.permissionMode === 'string' && raw.permissionMode.trim() ? raw.permissionMode.trim() : (prev.permissionMode || defaultPerm),
 		commandArgs: Array.isArray(raw.commandArgs) ? raw.commandArgs.map(String).slice(0, 32) : (prev.commandArgs || undefined),
 		enabled: raw.enabled === undefined ? (prev.enabled !== false) : !!raw.enabled,
 		// Keep existing secret unless explicitly replaced or cleared.
 		apiKey: raw.clearApiKey ? '' : (typeof raw.apiKey === 'string' && raw.apiKey.trim() ? raw.apiKey.trim() : (prev.apiKey || '')),
 		env: raw.env && typeof raw.env === 'object' ? raw.env : (prev.env || undefined),
 	}
-	if (next.dataDir) try { mkdirSync(expandHome(next.dataDir), { recursive: true }) } catch {}
-	if (next.shadowHome) try { mkdirSync(expandHome(next.shadowHome), { recursive: true }) } catch {}
+	if (!next.wslDistro) {
+		if (next.dataDir) try { mkdirSync(expandHome(next.dataDir), { recursive: true }) } catch {}
+		if (next.shadowHome) try { mkdirSync(expandHome(next.shadowHome), { recursive: true }) } catch {}
+	}
 	const updated = [...list.filter((x) => x.id !== id), next]
 	writeProvidersFile(updated)
 	HREG.modelsCache.delete(id)
+	HREG.wslCache.clear()
 	return { ok: true, instance: sanitizeInstance(next) }
 }
 
@@ -833,9 +1248,136 @@ function harnessDeleteInstance({ id } = {}) {
 	return { ok: true, deleted: id }
 }
 
-/** Official t3code-compatible managed Antigravity CLI installer (Linux, macOS, Windows). */
-async function harnessInstall({ driver = 'antigravity' } = {}) {
-	if (driver !== 'antigravity') throw Object.assign(new Error('managed install is supported for antigravity'), { code: 'harness/unsupported' })
+async function fetchCodexNpmAsset(p, a) {
+	const tgt = codexNpmTarget(p, a)
+	if (!tgt) throw Object.assign(new Error('unsupported platform/arch for managed Codex: ' + p + '/' + a), { code: 'harness/unsupported-platform' })
+	const latRes = await fetch(CODEX_NPM_REGISTRY + '/latest', { headers: { 'user-agent': 'dsh-fleet-agent' } })
+	if (!latRes.ok) throw Object.assign(new Error('failed to fetch @openai/codex latest metadata: HTTP ' + latRes.status), { code: 'harness/install-failed' })
+	const lat = await latRes.json()
+	const version = String(lat?.version || '').trim()
+	if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw Object.assign(new Error('invalid @openai/codex version: ' + version), { code: 'harness/install-failed' })
+	const pkgRes = await fetch(CODEX_NPM_REGISTRY + '/' + encodeURIComponent(version + '-' + tgt.tag), { headers: { 'user-agent': 'dsh-fleet-agent' } })
+	if (!pkgRes.ok) throw Object.assign(new Error('failed to fetch @openai/codex ' + version + '-' + tgt.tag + ': HTTP ' + pkgRes.status), { code: 'harness/install-failed' })
+	const pkg = await pkgRes.json()
+	const url = String(pkg?.dist?.tarball || '')
+	const integrity = String(pkg?.dist?.integrity || '')
+	if (!url.startsWith(CODEX_NPM_REGISTRY + '/-/')) throw Object.assign(new Error('unexpected @openai/codex tarball URL'), { code: 'harness/install-failed' })
+	if (!/^sha512-[A-Za-z0-9+/=]+$/.test(integrity)) throw Object.assign(new Error('missing SHA-512 integrity hash for @openai/codex'), { code: 'harness/install-failed' })
+	const dRes = await fetch(url, { headers: { 'user-agent': 'dsh-fleet-agent' } })
+	if (!dRes.ok) throw Object.assign(new Error('failed to download @openai/codex ' + version + ': HTTP ' + dRes.status), { code: 'harness/install-failed' })
+	const bytes = Buffer.from(await dRes.arrayBuffer())
+	const gotSri = 'sha512-' + createHash('sha512').update(bytes).digest('base64')
+	if (gotSri !== integrity) throw Object.assign(new Error('SHA-512 integrity mismatch for @openai/codex ' + version), { code: 'harness/install-checksum' })
+	return { version, tgt, bytes }
+}
+
+async function installManagedCodex({ wslDistro } = {}) {
+	const distro = typeof wslDistro === 'string' ? wslDistro.trim() : ''
+	if (distro) {
+		if (platform() !== 'win32') throw Object.assign(new Error('WSL install is only supported on Windows'), { code: 'harness/unsupported' })
+		const probe = await runCaptureEnv(wslExe(), [...wslDistroArgs(distro), '--', 'sh', '-c', 'printf "%s|%s" "$WSL_DISTRO_NAME" "$(uname -m)"'], { ...process.env, WSL_UTF8: '1' }, 10_000)
+		if (probe.code !== 0) throw Object.assign(new Error('Could not reach WSL distro ' + distro + ': ' + (probe.stderr || probe.stdout).trim()), { code: 'harness/install-failed' })
+		const [resolvedDistroRaw, unameM] = stripAnsi(probe.stdout).replace(/\u0000/g, '').trim().split('|')
+		const resolvedDistro = resolvedDistroRaw || distro
+		const wslArch = /aarch64|arm64/i.test(unameM || '') ? 'arm64' : 'x64'
+		const { version, tgt, bytes } = await fetchCodexNpmAsset('linux', wslArch)
+		const tmpDir = join(managedCodexRoot(), '.wsl-tmp-' + process.pid + '-' + Date.now())
+		mkdirSync(tmpDir, { recursive: true })
+		const tmpTgz = join(tmpDir, 'codex.tgz')
+		try {
+			writeFileSync(tmpTgz, bytes)
+			const tgzWsl = winToWslPath(tmpTgz)
+			const installScript = [
+				'set -eu',
+				'ROOT="$HOME/.dsh-fleet/managed/codex"',
+				'VER="$1"',
+				'TRIPLE="$2"',
+				'TGZ="$3"',
+				'TMP="$ROOT/.tmp-$$"',
+				'rm -rf "$TMP" && mkdir -p "$TMP"',
+				'tar -xzf "$TGZ" -C "$TMP"',
+				'BIN="$TMP/package/vendor/$TRIPLE/bin/codex"',
+				'if [ ! -f "$BIN" ]; then echo "codex binary missing in archive" >&2; exit 1; fi',
+				'chmod +x "$TMP/package/vendor/$TRIPLE/bin"/* 2>/dev/null || true',
+				'[ -d "$TMP/package/vendor/$TRIPLE/path" ] && chmod +x "$TMP/package/vendor/$TRIPLE/path"/* 2>/dev/null || true',
+				'rm -rf "$ROOT/$VER" && mv "$TMP" "$ROOT/$VER"',
+				'ln -sfn "$ROOT/$VER/package/vendor/$TRIPLE" "$ROOT/current"',
+				'mkdir -p "$HOME/.local/bin"',
+				'if [ ! -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then ln -sfn "$ROOT/current/bin/codex" "$HOME/.local/bin/codex"; fi',
+				'printf "%s" "$ROOT/current/bin/codex"',
+			].join('\n')
+			const res = await runCaptureEnv(wslExe(), [...wslDistroArgs(resolvedDistro), '--', 'sh', '-c', installScript, '_', version, tgt.triple, tgzWsl], { ...process.env, WSL_UTF8: '1' }, 180_000)
+			if (res.code !== 0) throw new Error((res.stderr || res.stdout || 'WSL extract failed').slice(0, 400))
+			const wslBin = stripAnsi(res.stdout).replace(/\u0000/g, '').trim()
+			const list = loadInstances()
+			const hasWsl = list.some((x) => x.driver === 'codex' && (x.wslDistro === resolvedDistro || (distro === 'default' && x.wslDistro === 'default')))
+			if (!hasWsl) {
+				const slug = resolvedDistro.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'default'
+				list.push({ id: 'codex-wsl-' + slug, driver: 'codex', label: 'Codex (WSL · ' + resolvedDistro + ')', wslDistro: resolvedDistro, permissionMode: 'workspace-write', enabled: true })
+				writeProvidersFile(list)
+			}
+			HREG.wslCache.clear()
+			HREG.modelsCache.clear()
+			return { ok: true, version, bin: wslBin, wslDistro: resolvedDistro }
+		} catch (e) {
+			throw Object.assign(new Error('WSL Codex install failed: ' + (e?.message || e)), { code: 'harness/install-failed' })
+		} finally {
+			try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+		}
+	}
+
+	const { version, tgt, bytes } = await fetchCodexNpmAsset(platform(), arch())
+	const root = managedCodexRoot()
+	const verDir = join(root, version)
+	const tmpDir = join(root, '.tmp-' + process.pid + '-' + Date.now())
+	mkdirSync(tmpDir, { recursive: true })
+	let binPath = ''
+	let vendorPathDir = null
+	try {
+		const tgz = join(tmpDir, 'codex.tgz')
+		writeFileSync(tgz, bytes)
+		const untar = await runCaptureEnv('tar', ['-xzf', tgz, '-C', tmpDir], process.env, 180_000)
+		if (untar.code !== 0) throw new Error('tar extract failed: ' + untar.stderr.slice(0, 300))
+		rmSync(tgz, { force: true })
+		const expectedRel = join('package', 'vendor', tgt.triple, 'bin', tgt.execName)
+		let found = join(tmpDir, expectedRel)
+		if (!existsSync(found)) found = findFileRecursive(tmpDir, [tgt.execName]) || ''
+		if (!found || !existsSync(found)) throw new Error('extracted archive did not contain ' + tgt.execName)
+		if (platform() !== 'win32') {
+			try {
+				for (const ent of readdirSync(dirname(found))) chmodSync(join(dirname(found), ent), 0o755)
+			} catch { try { chmodSync(found, 0o755) } catch {} }
+		}
+		const vPathTmp = join(tmpDir, 'package', 'vendor', tgt.triple, 'path')
+		if (existsSync(vPathTmp)) {
+			if (platform() !== 'win32') {
+				try { for (const ent of readdirSync(vPathTmp)) chmodSync(join(vPathTmp, ent), 0o755) } catch {}
+			}
+			vendorPathDir = join(verDir, 'package', 'vendor', tgt.triple, 'path')
+		}
+		binPath = join(verDir, found.slice(tmpDir.length + 1))
+		rmSync(verDir, { recursive: true, force: true })
+		renameSync(tmpDir, verDir)
+		const activeTmp = join(root, '.active-' + process.pid + '.json')
+		writeFileSync(activeTmp, JSON.stringify({ version, bin: binPath, vendorPathDir, installedAt: Date.now() }, null, 2) + '\n')
+		renameSync(activeTmp, join(root, 'active.json'))
+	} catch (e) {
+		try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+		throw Object.assign(new Error('Codex install failed: ' + (e?.message || e)), { code: 'harness/install-failed' })
+	}
+	const list = loadInstances()
+	if (!list.some((x) => x.driver === 'codex' && !x.wslDistro)) {
+		list.push({ id: 'codex-default', driver: 'codex', label: 'Codex', permissionMode: 'workspace-write', enabled: true })
+		writeProvidersFile(list)
+	}
+	for (const inst of list) if (inst.driver === 'codex') HREG.modelsCache.delete(inst.id)
+	return { ok: true, version, bin: binPath }
+}
+
+/** Managed CLI installer for Antigravity (official Google manifest) and Codex (@openai/codex npm SHA-512 verified). */
+async function harnessInstall({ driver = 'antigravity', wslDistro } = {}) {
+	if (driver === 'codex') return installManagedCodex({ wslDistro })
+	if (driver !== 'antigravity') throw Object.assign(new Error('managed install is supported for antigravity and codex'), { code: 'harness/unsupported' })
 	const target = agyCliTarget()
 	if (!target) throw Object.assign(new Error('unsupported platform/arch for managed Antigravity: ' + platform() + '/' + arch()), { code: 'harness/unsupported-platform' })
 	const mRes = await fetch(AGY_MANIFEST_BASE + '/' + target + '.json', { headers: { 'user-agent': 'dsh-fleet-agent' } })
@@ -886,7 +1428,7 @@ async function harnessInstall({ driver = 'antigravity' } = {}) {
 }
 
 function findFileRecursive(dir, names, depth = 0) {
-	if (depth > 4) return null
+	if (depth > 5) return null
 	for (const ent of readdirSync(dir, { withFileTypes: true })) {
 		const p = join(dir, ent.name)
 		if (ent.isFile() && names.includes(ent.name)) return p
@@ -895,52 +1437,101 @@ function findFileRecursive(dir, names, depth = 0) {
 	return null
 }
 
-/** Remote headless sign-in (starts CLI OAuth login and captures auth URL). */
-async function harnessAuthStart({ instanceId } = {}) {
+/** Remote headless sign-in (starts CLI OAuth/device login and captures auth URL & code). */
+async function harnessAuthStart({ instanceId, syncFromWindows } = {}) {
 	const inst = loadInstances().find((x) => x.id === instanceId)
 	if (!inst) throw Object.assign(new Error('unknown provider instance: ' + instanceId), { code: 'harness/not-found' })
-	const resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
-	if (!resolved) throw Object.assign(new Error(inst.driver + ' binary is not installed'), { code: 'harness/not-installed' })
+
+	// Convenient one-click copy of Windows Codex auth.json into a WSL Codex instance.
+	if (syncFromWindows && isWslCodex(inst)) {
+		const srcAuth = join(HOME, '.codex', 'auth.json')
+		if (!existsSync(srcAuth)) throw Object.assign(new Error('No Windows Codex login found at ' + srcAuth), { code: 'harness/not-found' })
+		const w = await probeWslCodex(inst, true)
+		if (!w?.ok || !w.codexHome) throw Object.assign(new Error('Could not resolve WSL CODEX_HOME for ' + inst.wslDistro), { code: 'harness/install-failed' })
+		const srcWsl = winToWslPath(srcAuth)
+		const cp = await runCaptureEnv(wslExe(), [...wslDistroArgs(inst.wslDistro), '--', 'sh', '-c', 'mkdir -p "$1" && cp "$2" "$1/auth.json" && chmod 600 "$1/auth.json"', '_', w.codexHome, srcWsl], { ...process.env, WSL_UTF8: '1' }, 10_000)
+		if (cp.code !== 0) throw Object.assign(new Error('Failed to copy Windows login to WSL: ' + (cp.stderr || cp.stdout).trim()), { code: 'harness/auth-failed' })
+		HREG.modelsCache.delete(inst.id)
+		HREG.wslCache.clear()
+		return { authId: null, status: 'done', mode: 'sync', synced: true, output: 'Copied Windows Codex login into WSL.' }
+	}
+
 	const env = buildInstanceEnv(inst)
-	let argv
-	if (inst.driver === 'antigravity') {
-		const gHome = agyHomeOf(inst)
-		try { mkdirSync(gHome, { recursive: true }) } catch {}
-		// Force headless SSH code/URL login flow during explicit Sign in.
-		env.SSH_CONNECTION = env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0'
-		argv = ['acp', '--login', '--gemini-dir', gHome]
-	} else if (inst.driver === 'codex') {
-		argv = ['login']
-		if (inst.shadowHome) env.CODEX_HOME = expandHome(inst.shadowHome)
-	} else if (inst.driver === 'claude') {
-		argv = ['auth', 'login']
+	let spawnBin = null
+	let spawnArgs = []
+	let mode = 'code'
+	if (isWslCodex(inst)) {
+		const w = await probeWslCodex(inst, true)
+		if (!w?.bin) throw Object.assign(new Error('codex is not installed inside WSL (' + inst.wslDistro + ')'), { code: 'harness/not-installed' })
+		spawnBin = wslExe()
+		const wslEnv = []
+		const targetDir = inst.shadowHome || inst.dataDir
+		if (targetDir) wslEnv.push('CODEX_HOME=' + targetDir)
+		spawnArgs = [...wslDistroArgs(inst.wslDistro), '--', ...(wslEnv.length ? ['env', ...wslEnv] : []), w.bin, 'login', '--device-auth']
+		env.WSL_UTF8 = '1'
+		mode = 'device'
 	} else {
-		throw Object.assign(new Error('interactive login not needed for ' + inst.driver), { code: 'harness/unsupported' })
+		const resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
+		if (!resolved) throw Object.assign(new Error(inst.driver + ' binary is not installed'), { code: 'harness/not-installed' })
+		spawnBin = resolved.bin
+		if (inst.driver === 'antigravity') {
+			const gHome = agyHomeOf(inst)
+			try { mkdirSync(gHome, { recursive: true }) } catch {}
+			// Force headless SSH code/URL login flow during explicit Sign in.
+			env.SSH_CONNECTION = env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0'
+			spawnArgs = ['acp', '--login', '--gemini-dir', gHome]
+		} else if (inst.driver === 'codex') {
+			spawnArgs = ['login', '--device-auth']
+			if (inst.shadowHome) env.CODEX_HOME = expandHome(inst.shadowHome)
+			mode = 'device'
+		} else if (inst.driver === 'claude') {
+			spawnArgs = ['auth', 'login']
+		} else {
+			throw Object.assign(new Error('interactive login not needed for ' + inst.driver), { code: 'harness/unsupported' })
+		}
 	}
 	const authId = 'auth_' + Math.random().toString(36).slice(2, 10)
-	const child = spawn(resolved.bin, argv, { env, windowsHide: true, shell: platform() === 'win32' && /\.(cmd|ps1)$/i.test(resolved.bin), stdio: ['pipe', 'pipe', 'pipe'] })
-	const rec = { authId, instanceId, child, url: null, output: '', status: 'pending', createdAt: Date.now() }
+	const child = spawn(spawnBin, spawnArgs, { env, windowsHide: true, shell: platform() === 'win32' && /\.(cmd|ps1)$/i.test(spawnBin), stdio: ['pipe', 'pipe', 'pipe'] })
+	const rec = { authId, instanceId, driver: inst.driver, mode, child, url: null, deviceCode: null, output: '', status: 'pending', createdAt: Date.now() }
 	HREG.auths.set(authId, rec)
 	const onChunk = (d) => {
-		rec.output = (rec.output + stripAnsi(String(d))).slice(-8000)
+		rec.output = (rec.output + stripAnsi(String(d)).replace(/\u0000/g, '')).slice(-8000)
 		if (!rec.url) {
 			const m = /https?:\/\/[^\s"'<>]+/i.exec(rec.output)
 			if (m) rec.url = m[0]
 		}
+		if (rec.mode === 'device' && !rec.deviceCode) {
+			rec.deviceCode = parseCodexDeviceCode(rec.output)
+		}
 	}
 	child.stdout.on('data', onChunk)
 	child.stderr.on('data', onChunk)
-	child.on('close', (code) => { rec.status = code === 0 ? 'done' : 'failed'; rec.exitCode = code })
-	// Wait up to 25s for the auth URL (Windows agy.exe unpacks on cold start)
+	child.on('close', (code) => {
+		rec.status = code === 0 ? 'done' : 'failed'
+		rec.exitCode = code
+		if (code === 0) {
+			HREG.modelsCache.delete(instanceId)
+			HREG.wslCache.clear()
+		}
+	})
+	// Wait up to 25s for the auth URL (and device code for Codex)
 	const deadline = Date.now() + 25_000
-	while (!rec.url && rec.status === 'pending' && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200))
-	return { authId, status: rec.status, url: rec.url, output: rec.output.slice(-1500) }
+	while (rec.status === 'pending' && Date.now() < deadline) {
+		if (rec.mode === 'device' ? (rec.url && rec.deviceCode) : !!rec.url) break
+		await new Promise((r) => setTimeout(r, 200))
+	}
+	return { authId, status: rec.status, mode: rec.mode, url: rec.url, deviceCode: rec.deviceCode, output: rec.output.slice(-1500) }
 }
 
 function harnessAuthStatus({ authId } = {}) {
 	const rec = HREG.auths.get(authId)
 	if (!rec) throw Object.assign(new Error('unknown auth session'), { code: 'harness/not-found' })
-	return { authId, status: rec.status, url: rec.url, output: rec.output.slice(-1500) }
+	const out = { authId, status: rec.status, mode: rec.mode, url: rec.url, deviceCode: rec.deviceCode, output: rec.output.slice(-1500) }
+	if (rec.status === 'done') {
+		HREG.modelsCache.delete(rec.instanceId)
+		HREG.auths.delete(authId)
+	}
+	return out
 }
 
 async function harnessAuthSubmit({ authId, code } = {}) {
@@ -949,7 +1540,7 @@ async function harnessAuthSubmit({ authId, code } = {}) {
 	if (rec.status === 'pending' && typeof code === 'string' && code.trim()) {
 		const eol = platform() === 'win32' ? '\r\n' : '\n'
 		try { rec.child.stdin.write(code.trim() + eol) } catch {}
-		// Wait up to 20s for the CLI to exchange the code with Google and write the token file
+		// Wait up to 20s for the CLI to exchange the code and write the token file
 		const deadline = Date.now() + 20_000
 		while (rec.status === 'pending' && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200))
 	}
@@ -957,7 +1548,7 @@ async function harnessAuthSubmit({ authId, code } = {}) {
 		HREG.modelsCache.delete(rec.instanceId)
 		HREG.auths.delete(authId)
 	}
-	return { authId, status: rec.status, url: rec.url, output: rec.output.slice(-1500) }
+	return { authId, status: rec.status, mode: rec.mode, url: rec.url, deviceCode: rec.deviceCode, output: rec.output.slice(-1500) }
 }
 
 function harnessAuthCancel({ authId } = {}) {
@@ -968,39 +1559,160 @@ function harnessAuthCancel({ authId } = {}) {
 
 // ---------------- native thread listing & transcripts across drivers ----------------
 
-function listCodexThreads(inst, limit = 40) {
-	const root = join(expandHome(inst.dataDir) || join(HOME, '.codex'), 'sessions')
-	if (!existsSync(root)) return []
-	const files = []
-	const walk = (d, depth = 0) => {
-		if (depth > 4) return
-		let ents; try { ents = readdirSync(d, { withFileTypes: true }) } catch { return }
-		for (const e of ents) {
-			const p = join(d, e.name)
-			if (e.isDirectory()) walk(p, depth + 1)
-			else if (e.isFile() && e.name.endsWith('.jsonl')) { try { const st = statSync(p); files.push({ p, mtime: st.mtimeMs }) } catch {} }
+export function isCodexBoilerplate(text) {
+	const t = String(text || '').trim()
+	if (!t) return true
+	return /^(?:<environment_context>|<permissions instructions>|<collaboration_mode>|<INSTRUCTIONS>|# AGENTS\.md instructions|<user_instructions>|<system-reminder>)/i.test(t)
+}
+
+export function parseCodexRolloutMeta(content, fallbackId = '') {
+	let id = fallbackId, cwd = null, title = null, model = null
+	const lines = String(content || '').split(/\r?\n/)
+	for (let i = 0; i < lines.length && i < 80; i++) {
+		const line = lines[i].trim()
+		if (!line) continue
+		let j
+		try { j = JSON.parse(line) } catch { continue }
+		if (j.type === 'session_meta' && j.payload) {
+			id = j.payload.id || id
+			cwd = normalizeCodexCwd(j.payload.cwd) || cwd
+			model = j.payload.model || model
+		}
+		if (!model && j.type === 'turn_context' && j.payload?.model) model = j.payload.model
+		if (!title && j.type === 'event_msg' && j.payload?.type === 'user_message' && typeof j.payload.message === 'string') {
+			const clean = j.payload.message.trim()
+			if (clean && !isCodexBoilerplate(clean)) title = clean.replace(/\s+/g, ' ').slice(0, 100)
+		}
+		if (!title && j.type === 'response_item' && j.payload?.type === 'message' && j.payload.role === 'user') {
+			const c = j.payload.content
+			const txt = typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x?.text || '').join(' ') : ''
+			const clean = txt.trim()
+			if (clean && !isCodexBoilerplate(clean)) title = clean.replace(/\s+/g, ' ').slice(0, 100)
+		}
+		if (id && cwd && title && model) break
+	}
+	return { id, cwd, title, model }
+}
+
+export function parseCodexRolloutTranscript(content) {
+	const messages = []
+	const eventFallback = []
+	let hasResponseItems = false
+	for (const rawLine of String(content || '').split(/\r?\n/)) {
+		const line = rawLine.trim()
+		if (!line) continue
+		let j
+		try { j = JSON.parse(line) } catch { continue }
+		if (j.type === 'response_item' && j.payload) {
+			const p = j.payload
+			if (p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
+				const raw = Array.isArray(p.content) ? p.content : (typeof p.content === 'string' ? [{ text: p.content }] : [])
+				const txt = raw.map((c) => c?.text || '').filter(Boolean).join('\n').trim()
+				if (!txt) continue
+				if (p.role === 'user' && isCodexBoilerplate(txt)) continue
+				hasResponseItems = true
+				messages.push({ role: p.role, content: [{ type: 'text', text: txt }] })
+			} else if (p.type === 'reasoning') {
+				const parts = Array.isArray(p.summary) ? p.summary.map((s) => s?.text || '').filter(Boolean) : []
+				const txt = parts.join('\n').trim()
+				if (txt) {
+					hasResponseItems = true
+					messages.push({ role: 'assistant', content: [{ type: 'reasoning', text: txt }] })
+				}
+			} else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+				hasResponseItems = true
+				let args = p.arguments ?? p.input ?? null
+				if (typeof args === 'string') { try { args = JSON.parse(args) } catch {} }
+				messages.push({ role: 'assistant', content: [{ type: 'tool-call', id: String(p.call_id || p.id || ''), name: p.name || 'tool', args }] })
+			} else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+				hasResponseItems = true
+				const out = typeof p.output === 'string'
+					? p.output
+					: Array.isArray(p.output)
+						? p.output.map((x) => (typeof x === 'string' ? x : (x?.text ?? ''))).filter(Boolean).join('\n')
+						: JSON.stringify(p.output ?? '')
+				messages.push({ role: 'assistant', content: [{ type: 'tool-result', id: String(p.call_id || p.id || ''), name: p.name || 'tool', text: out.slice(0, 20000), isError: false }] })
+			}
+		} else if (j.type === 'event_msg' && j.payload) {
+			if (j.payload.type === 'user_message' && typeof j.payload.message === 'string' && j.payload.message.trim()) {
+				eventFallback.push({ role: 'user', content: [{ type: 'text', text: j.payload.message.trim() }] })
+			} else if (j.payload.type === 'agent_message' && typeof j.payload.message === 'string' && j.payload.message.trim()) {
+				eventFallback.push({ role: 'assistant', content: [{ type: 'text', text: j.payload.message.trim() }] })
+			}
 		}
 	}
-	walk(root)
-	files.sort((a, b) => b.mtime - a.mtime)
-	const out = []
-	for (const f of files.slice(0, limit)) {
-		try {
-			const head = readFileSync(f.p, 'utf8').slice(0, 16_000).split(/\r?\n/).filter(Boolean)
-			let id = basename(f.p, '.jsonl'), cwd = null, title = null, model = null
-			for (const line of head.slice(0, 30)) {
-				const j = JSON.parse(line)
-				if (j.type === 'session_meta' && j.payload) { id = j.payload.id || id; cwd = j.payload.cwd || cwd; model = j.payload.model || model }
-				if (!title && (j.type === 'response_item' || j.type === 'event_msg')) {
-					const msg = j.payload?.role === 'user' ? j.payload?.content : j.payload?.type === 'user_message' ? j.payload?.message : null
-					const txt = typeof msg === 'string' ? msg : Array.isArray(msg) ? msg.map((c) => c?.text || '').join(' ') : ''
-					if (txt.trim()) title = txt.trim().replace(/\s+/g, ' ').slice(0, 100)
+	return hasResponseItems ? messages : eventFallback
+}
+
+async function listCodexThreads(inst, limit = 40) {
+	if (isWslCodex(inst) && !cachedWslCodexInfo(inst)) await probeWslCodex(inst).catch(() => null)
+	const base = codexHomeDir(inst)
+	if (!base || !existsSync(base)) return []
+	const wslInfo = cachedWslCodexInfo(inst)
+	const byId = new Map()
+
+	// 1. Fast authoritative index from state_5.sqlite (shared by Codex Desktop + Codex CLI)
+	const dbPath = join(base, 'state_5.sqlite')
+	if (existsSync(dbPath)) {
+		const sq = await sqlite()
+		if (sq?.DatabaseSync) {
+			let db
+			try {
+				db = new sq.DatabaseSync(dbPath, { readOnly: true })
+				const rows = db.prepare(
+					'SELECT id, rollout_path, cwd, title, name, first_user_message, preview, model, updated_at, updated_at_ms FROM threads WHERE archived = 0 ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT ?'
+				).all(Math.max(1, limit))
+				for (const r of rows) {
+					if (!r?.id) continue
+					let file = r.rollout_path || null
+					if (file && isWslCodex(inst) && wslInfo?.codexHome && wslInfo?.codexHomeWin && file.startsWith(wslInfo.codexHome)) {
+						file = join(wslInfo.codexHomeWin, file.slice(wslInfo.codexHome.length).replace(/^\/+/, '').replace(/\//g, '\\'))
+					}
+					const rawTitle = (r.name || r.title || r.first_user_message || r.preview || '').trim()
+					const title = rawTitle && !isCodexBoilerplate(rawTitle) ? rawTitle.replace(/\s+/g, ' ').slice(0, 100) : 'Codex thread'
+					const updatedAt = Number(r.updated_at_ms || (r.updated_at ? r.updated_at * 1000 : 0)) || 0
+					byId.set(r.id, { threadId: r.id, instanceId: inst.id, driver: 'codex', cwd: normalizeCodexCwd(r.cwd), title, model: r.model || null, updatedAt, file })
 				}
-			}
-			out.push({ threadId: id, instanceId: inst.id, driver: 'codex', cwd, title: title || 'Codex thread', model, updatedAt: f.mtime, file: f.p })
-		} catch {}
+			} catch {} finally { try { db?.close() } catch {} }
+		}
 	}
-	return out
+
+	// 2. Scan sessions/**/*.jsonl (catches threads not yet indexed in sqlite or older Codex versions)
+	const root = join(base, 'sessions')
+	if (existsSync(root)) {
+		const files = []
+		const walk = (d, depth = 0) => {
+			if (depth > 4) return
+			let ents; try { ents = readdirSync(d, { withFileTypes: true }) } catch { return }
+			for (const e of ents) {
+				const p = join(d, e.name)
+				if (e.isDirectory()) walk(p, depth + 1)
+				else if (e.isFile() && e.name.endsWith('.jsonl')) { try { const st = statSync(p); files.push({ p, mtime: st.mtimeMs }) } catch {} }
+			}
+		}
+		walk(root)
+		files.sort((a, b) => b.mtime - a.mtime)
+		for (const f of files.slice(0, limit)) {
+			try {
+				// Read enough bytes to span large session_meta lines (base_instructions can be >32KB).
+				const raw = readFileSync(f.p, 'utf8')
+				const head = raw.length > 262_144 ? raw.slice(0, 262_144) : raw
+				const meta = parseCodexRolloutMeta(head, basename(f.p, '.jsonl'))
+				const prev = byId.get(meta.id)
+				if (prev) {
+					if (!prev.file || !existsSync(prev.file)) prev.file = f.p
+					if (!prev.cwd && meta.cwd) prev.cwd = meta.cwd
+					if ((!prev.title || prev.title === 'Codex thread') && meta.title) prev.title = meta.title
+					if (!prev.model && meta.model) prev.model = meta.model
+					prev.updatedAt = Math.max(prev.updatedAt || 0, f.mtime)
+				} else {
+					byId.set(meta.id, { threadId: meta.id, instanceId: inst.id, driver: 'codex', cwd: meta.cwd, title: meta.title || 'Codex thread', model: meta.model, updatedAt: f.mtime, file: f.p })
+				}
+			} catch {}
+		}
+	}
+
+	return [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, limit)
 }
 
 function listClaudeThreads(inst, limit = 40) {
@@ -1069,12 +1781,34 @@ function fileUriToPath(uri) {
 	return p || null
 }
 
+function openAgyDb(sq, dbPath) {
+	try { return new sq.DatabaseSync(dbPath, { open: true, readOnly: true }) }
+	catch { return new sq.DatabaseSync(dbPath, { open: true }) }
+}
+
+function agyConvDirsOf(inst) {
+	const dirs = []
+	const primary = join(agyHomeOf(inst), 'antigravity-cli', 'conversations')
+	const fallback = join(HOME, '.gemini', 'antigravity-cli', 'conversations')
+	dirs.push(primary)
+	if (fallback !== primary) dirs.push(fallback)
+	return dirs
+}
+
+function findAgyDbPath(inst, threadId) {
+	for (const d of agyConvDirsOf(inst)) {
+		const p = join(d, threadId + '.db')
+		if (existsSync(p)) return p
+	}
+	return null
+}
+
 async function readAgyDbMeta(dbPath) {
 	const sq = await sqlite()
 	if (!sq) return {}
 	let db
 	try {
-		db = new sq.DatabaseSync(dbPath, { open: true, readOnly: true })
+		db = openAgyDb(sq, dbPath)
 		let cwd = null, firstPrompt = null
 		const mRow = db.prepare('SELECT data FROM trajectory_metadata_blob WHERE id = ? LIMIT 1').get('main')
 		if (mRow && mRow.data) {
@@ -1100,10 +1834,10 @@ async function readAgyDbMeta(dbPath) {
 
 async function readAgyDbTranscript(dbPath) {
 	const sq = await sqlite()
-	if (!sq || !existsSync(dbPath)) return []
+	if (!sq || !dbPath || !existsSync(dbPath)) return []
 	let db
 	try {
-		db = new sq.DatabaseSync(dbPath, { open: true, readOnly: true })
+		db = openAgyDb(sq, dbPath)
 		const rows = db.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all()
 		const messages = []
 		for (const row of rows) {
@@ -1154,42 +1888,49 @@ async function readAgyDbTranscript(dbPath) {
 }
 
 async function listAgyThreads(inst, limit = 40) {
-	const gHome = agyHomeOf(inst)
-	const convDir = join(gHome, 'antigravity-cli', 'conversations')
 	const titlesById = new Map()
 	const runningById = new Map()
 	const resolved = resolveHarnessBinary('antigravity', inst.binaryPath)
 	if (resolved) {
-		const r = await runCaptureEnv(resolved.bin, ['conversations', 'list'], buildInstanceEnv(inst), 12_000)
-		if (r.code === 0) {
-			for (const line of stripAnsi(r.stdout).split(/\r?\n/)) {
-				const m = /^([0-9a-f-]{8,64})\s+(.+)$/i.exec(line.trim())
-				if (!m) continue
-				const sm = /^\d+(?:\.\d+)?\s*[KMGB]+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(active|idle|running|done|failed)\s*(.*)$/i.exec(m[2].trim())
-				const title = sm ? sm[3].trim() : m[2].trim()
-				if (title && title !== '(untitled)') titlesById.set(m[1], title)
-				if (sm && /^(active|running)$/i.test(sm[2])) runningById.set(m[1], true)
+		const restoreAgy = swapAgyAuth(inst)
+		try {
+			const r = await runCaptureEnv(resolved.bin, ['conversations', 'list'], buildInstanceEnv(inst), 12_000)
+			if (r.code === 0) {
+				for (const line of stripAnsi(r.stdout).split(/\r?\n/)) {
+					const m = /^([0-9a-f-]{8,64})\s+(.+)$/i.exec(line.trim())
+					if (!m) continue
+					const sm = /^\d+(?:\.\d+)?\s*[KMGB]+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(active|idle|running|done|failed)\s*(.*)$/i.exec(m[2].trim())
+					const title = sm ? sm[3].trim() : m[2].trim()
+					if (title && title !== '(untitled)') titlesById.set(m[1], title)
+					if (sm && /^(active|running)$/i.test(sm[2])) runningById.set(m[1], true)
+				}
 			}
-		}
+		} finally { restoreAgy() }
 	}
 	const out = []
 	const seen = new Set()
-	if (existsSync(convDir)) {
-		const files = []
+	const filesById = new Map()
+	for (const convDir of agyConvDirsOf(inst)) {
+		if (!existsSync(convDir)) continue
 		try {
 			for (const e of readdirSync(convDir, { withFileTypes: true })) {
 				if (!e.isFile() || !e.name.endsWith('.db')) continue
+				const id = basename(e.name, '.db')
 				const p = join(convDir, e.name)
-				try { files.push({ id: basename(e.name, '.db'), p, mtime: statSync(p).mtimeMs }) } catch {}
+				try {
+					const mtime = statSync(p).mtimeMs
+					const prev = filesById.get(id)
+					if (!prev || mtime > prev.mtime) filesById.set(id, { id, p, mtime })
+				} catch {}
 			}
 		} catch {}
-		files.sort((a, b) => b.mtime - a.mtime)
-		for (const f of files.slice(0, limit)) {
-			seen.add(f.id)
-			const meta = await readAgyDbMeta(f.p)
-			const title = titlesById.get(f.id) || meta.firstPrompt || ('Antigravity ' + f.id.slice(0, 8))
-			out.push({ threadId: f.id, instanceId: inst.id, driver: 'antigravity', cwd: meta.cwd || null, title: title.slice(0, 100), updatedAt: f.mtime, running: !!runningById.get(f.id) })
-		}
+	}
+	const files = [...filesById.values()].sort((a, b) => b.mtime - a.mtime)
+	for (const f of files.slice(0, limit)) {
+		seen.add(f.id)
+		const meta = await readAgyDbMeta(f.p)
+		const title = titlesById.get(f.id) || meta.firstPrompt || ('Antigravity ' + f.id.slice(0, 8))
+		out.push({ threadId: f.id, instanceId: inst.id, driver: 'antigravity', cwd: meta.cwd || null, title: title.slice(0, 100), updatedAt: f.mtime, running: !!runningById.get(f.id) })
 	}
 	// Include any conversations listed by CLI that didn't have a local .db in convDir
 	for (const [id, title] of titlesById) {
@@ -1203,7 +1944,7 @@ async function harnessList({ instanceId, limit = 40 } = {}) {
 	const list = loadInstances().filter((x) => x.enabled !== false && (!instanceId || x.id === instanceId))
 	const items = []
 	for (const inst of list) {
-		if (inst.driver === 'codex') items.push(...listCodexThreads(inst, limit))
+		if (inst.driver === 'codex') items.push(...(await listCodexThreads(inst, limit)))
 		else if (inst.driver === 'claude') items.push(...listClaudeThreads(inst, limit))
 		else if (inst.driver === 'antigravity') items.push(...(await listAgyThreads(inst, limit)))
 		else if (inst.driver === 'cursor') {
@@ -1220,7 +1961,7 @@ async function harnessTranscript({ instanceId, threadId } = {}) {
 	if (!inst) throw Object.assign(new Error('unknown instance: ' + instanceId), { code: 'harness/not-found' })
 	if (inst.driver === 'cursor') return cursorTranscript({ chatId: threadId })
 	if (inst.driver === 'antigravity') {
-		const dbPath = join(agyHomeOf(inst), 'antigravity-cli', 'conversations', threadId + '.db')
+		const dbPath = findAgyDbPath(inst, threadId)
 		const msgs = await readAgyDbTranscript(dbPath)
 		return { threadId, instanceId, driver: 'antigravity', messages: msgs }
 	}
@@ -1246,18 +1987,9 @@ async function harnessTranscript({ instanceId, threadId } = {}) {
 			}
 		}
 	} else if (inst.driver === 'codex') {
-		const hit = listCodexThreads(inst, 200).find((x) => x.threadId === threadId)
-		if (hit?.file) {
-			for (const line of readFileSync(hit.file, 'utf8').split(/\r?\n/).filter(Boolean)) {
-				try {
-					const j = JSON.parse(line)
-					if (j.type === 'response_item' && j.payload?.type === 'message') {
-						const role = j.payload.role === 'user' ? 'user' : 'assistant'
-						const txt = (j.payload.content || []).map((c) => c?.text || '').filter(Boolean).join('\n')
-						if (txt) messages.push({ role, content: [{ type: 'text', text: txt }] })
-					}
-				} catch {}
-			}
+		const hit = (await listCodexThreads(inst, 200)).find((x) => x.threadId === threadId)
+		if (hit?.file && existsSync(hit.file)) {
+			try { messages.push(...parseCodexRolloutTranscript(readFileSync(hit.file, 'utf8'))) } catch {}
 		}
 	}
 	return { threadId, instanceId, driver: inst.driver, messages }
@@ -1265,8 +1997,37 @@ async function harnessTranscript({ instanceId, threadId } = {}) {
 
 // ---------------- unified streaming runner (Antigravity / Codex / Claude / ACP / Cursor) ----------------
 
+/**
+ * `agy models`, `agy conversations`, and `agy --print` read `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`
+ * and ignore `GEMINI_HOME`. When an isolated Antigravity plan signed in with `agy acp --login --gemini-dir <gHome>`,
+ * temporarily place its token at the default path for the duration of the command, then restore any prior file.
+ */
+function swapAgyAuth(inst) {
+	if (inst.driver !== 'antigravity') return () => {}
+	const gHome = agyHomeOf(inst)
+	const defHome = join(HOME, '.gemini')
+	if (gHome === defHome) return () => {}
+	const src = agyTokenPathOf(gHome)
+	if (!src) return () => {}
+	const mainDir = join(defHome, 'antigravity-cli')
+	const mainTok = join(mainDir, 'antigravity-oauth-token')
+	const bak = join(mainDir, '.antigravity-oauth-token.fleet-bak-' + process.pid + '-' + Date.now())
+	let hadMain = false
+	try {
+		mkdirSync(mainDir, { recursive: true })
+		if (existsSync(mainTok)) { copyFileSync(mainTok, bak); hadMain = true }
+		copyFileSync(src, mainTok)
+	} catch { return () => {} }
+	return () => {
+		try {
+			if (hadMain && existsSync(bak)) renameSync(bak, mainTok)
+			else if (!hadMain) rmSync(mainTok, { force: true })
+		} catch {}
+	}
+}
+
 function swapCodexShadowAuth(inst) {
-	if (inst.driver !== 'codex' || !inst.shadowHome) return () => {}
+	if (inst.driver !== 'codex' || !inst.shadowHome || isWslCodex(inst)) return () => {}
 	const mainDir = expandHome(inst.dataDir) || join(HOME, '.codex')
 	const shadowAuth = join(expandHome(inst.shadowHome), 'auth.json')
 	const mainAuth = join(mainDir, 'auth.json')
@@ -1393,23 +2154,32 @@ async function* runAcpTurn(inst, resolved, args, signal) {
 export async function* harnessRun(args, signal) {
 	const { runId, instanceId, threadId, cwd, prompt, model, effort, permissionMode, useAcp } = args ?? {}
 	if (typeof prompt !== 'string' || !prompt.trim()) throw Object.assign(new Error('prompt is required'), { code: 'harness/bad-prompt' })
-	if (typeof cwd !== 'string' || !cwd || !existsSync(cwd)) throw Object.assign(new Error('cwd does not exist: ' + cwd), { code: 'harness/bad-cwd' })
 	const inst = loadInstances().find((x) => x.id === instanceId)
 	if (!inst) throw Object.assign(new Error('unknown provider instance: ' + instanceId), { code: 'harness/not-found' })
+	const wslMode = isWslCodex(inst)
+	if (typeof cwd !== 'string' || !cwd || (!wslMode && !existsSync(cwd))) throw Object.assign(new Error('cwd does not exist: ' + cwd), { code: 'harness/bad-cwd' })
 	if (inst.driver === 'cursor') {
 		for await (const ev of cursorRun({ runId, chatId: threadId, cwd, prompt, model: model || inst.defaultModel, mode: permissionMode === 'plan' || permissionMode === 'ask' ? permissionMode : undefined, force: permissionMode === 'full-access' }, signal)) yield ev
 		return
 	}
-	const resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
-	if (!resolved) throw Object.assign(new Error(inst.driver + ' is not installed on this machine'), { code: 'harness/not-installed' })
+	let resolved = null
+	if (wslMode) {
+		const w = await probeWslCodex(inst, false)
+		if (w?.bin) resolved = { bin: w.bin, source: w.source || 'path', wsl: w }
+	} else {
+		resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
+	}
+	if (!resolved) throw Object.assign(new Error(inst.driver + (wslMode ? ' (WSL ' + inst.wslDistro + ')' : '') + ' is not installed on this machine'), { code: 'harness/not-installed' })
 	if (inst.driver === 'acp' || (inst.driver === 'antigravity' && useAcp)) {
 		for await (const ev of runAcpTurn(inst, resolved, { runId, threadId, cwd, prompt, permissionMode: permissionMode || inst.permissionMode }, signal)) yield ev
 		return
 	}
 
-	const restoreShadow = swapCodexShadowAuth(inst)
+	const restoreCodex = swapCodexShadowAuth(inst)
+	const restoreAgy = swapAgyAuth(inst)
+	const restoreShadow = () => { restoreAgy(); restoreCodex() }
 	const env = buildInstanceEnv(inst)
-	const perm = permissionMode || inst.permissionMode || 'auto'
+	const perm = permissionMode || inst.permissionMode || (inst.driver === 'codex' ? 'workspace-write' : 'auto')
 	const chosenModel = model || inst.defaultModel || ''
 	let argv = []
 	let stdinPayload = null
@@ -1424,27 +2194,39 @@ export async function* harnessRun(args, signal) {
 		if (platform() === 'linux') { try { apparmorBlocked = readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim() === '1' } catch {} }
 		if (perm === 'full-access' || (perm === 'auto' && apparmorBlocked)) argv.push('--dangerously-skip-permissions')
 		else if (perm === 'plan' || perm === 'auto' || perm === 'accept-edits') argv.push('--mode', perm)
-		argv.push('--print', prompt)
+		argv.push('--print=' + prompt)
 	} else if (inst.driver === 'codex') {
-		argv = threadId ? ['exec', 'resume', String(threadId), '--json'] : ['exec', '--json']
-		if (chosenModel) argv.push('--model', chosenModel)
-		if (effort) argv.push('-c', 'model_reasoning_effort=' + String(effort))
-		if (perm === 'full-access') argv.push('--dangerously-bypass-approvals-and-sandbox')
-		else if (perm === 'read-only') argv.push('--sandbox', 'read-only')
-		else argv.push('--full-auto')
-		argv.push('-')
+		argv = buildCodexExecArgs({ threadId, model: chosenModel, effort, permissionMode: perm })
 		stdinPayload = prompt
 	} else if (inst.driver === 'claude') {
 		argv = ['-p', '--output-format', 'stream-json', '--verbose']
 		if (threadId) argv.push('--resume', String(threadId))
 		if (chosenModel) argv.push('--model', chosenModel)
+		if (effort) argv.push('--effort', String(effort))
 		if (perm === 'full-access') argv.push('--dangerously-skip-permissions')
 		else if (perm === 'plan') argv.push('--permission-mode', 'plan')
 		else if (perm === 'accept-edits') argv.push('--permission-mode', 'acceptEdits')
 		argv.push(prompt)
 	}
 
-	const child = spawn(resolved.bin, argv, { cwd, env, windowsHide: true, shell: platform() === 'win32' && /\.(cmd|ps1)$/i.test(resolved.bin), stdio: [stdinPayload != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+	let spawnBin = resolved.bin
+	let spawnArgs = argv
+	let spawnCwd = cwd
+	if (wslMode) {
+		const wslCwd = winToWslPath(cwd)
+		const wslEnv = ['NO_COLOR=1', 'NO_OPEN_BROWSER=1']
+		if (inst.dataDir) wslEnv.push('CODEX_HOME=' + inst.dataDir)
+		if (inst.apiKey) wslEnv.push('OPENAI_API_KEY=' + inst.apiKey)
+		if (inst.env && typeof inst.env === 'object') {
+			for (const [k, v] of Object.entries(inst.env)) if (typeof k === 'string' && typeof v === 'string') wslEnv.push(k + '=' + v)
+		}
+		spawnBin = wslExe()
+		spawnArgs = [...wslDistroArgs(inst.wslDistro), '--', 'sh', '-c', 'cd "$1" && shift && exec env "$@"', '_', wslCwd, ...wslEnv, resolved.bin, ...argv]
+		spawnCwd = existsSync(cwd) ? cwd : HOME
+		env.WSL_UTF8 = '1'
+	}
+
+	const child = spawn(spawnBin, spawnArgs, { cwd: spawnCwd, env, windowsHide: true, shell: platform() === 'win32' && /\.(cmd|ps1)$/i.test(spawnBin), stdio: [stdinPayload != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
 	if (stdinPayload != null) { try { child.stdin.end(stdinPayload) } catch {} }
 	HREG.procs.set(runId, { child, driver: inst.driver, instanceId: inst.id, threadId, cancel() { try { child.kill(platform() === 'win32' ? undefined : 'SIGTERM') } catch {} } })
 	const queue = []
@@ -1500,6 +2282,16 @@ export async function* harnessRun(args, signal) {
 				} else if (it.type === 'file_change') {
 					push({ type: 'tool-call', id: it.id, name: 'edit', args: { changes: it.changes } })
 					push({ type: 'tool-result', id: it.id, name: 'edit', text: JSON.stringify(it.changes || ''), isError: it.status === 'failed' })
+				} else if (it.type === 'mcp_tool_call') {
+					const name = (it.server ? it.server + ':' : '') + (it.tool || 'mcp')
+					push({ type: 'tool-call', id: it.id, name, args: it.arguments ?? null })
+					const outTxt = it.error?.message || (typeof it.result === 'string' ? it.result : JSON.stringify(it.result ?? ''))
+					push({ type: 'tool-result', id: it.id, name, text: String(outTxt).slice(0, 20000), isError: it.status === 'failed' || !!it.error })
+				} else if (it.type === 'web_search') {
+					push({ type: 'tool-call', id: it.id, name: 'web_search', args: { query: it.query } })
+					push({ type: 'tool-result', id: it.id, name: 'web_search', text: it.query || '', isError: false })
+				} else if (it.type === 'todo_list' && Array.isArray(it.items)) {
+					push({ type: 'todo', items: it.items })
 				}
 			} else if (ev.type === 'turn.completed' && ev.usage) {
 				push({ type: 'usage', usage: ev.usage })
@@ -1595,10 +2387,16 @@ function harnessAnswer({ runId, eventId, outcome } = {}) {
 async function harnessModels({ instanceId } = {}) {
 	const inst = loadInstances().find((x) => x.id === instanceId)
 	if (!inst) throw Object.assign(new Error('unknown instance: ' + instanceId), { code: 'harness/not-found' })
-	const resolved = resolveHarnessBinary(inst.driver, inst.binaryPath)
-	if (!resolved) return { items: [] }
+	let bin = null
+	if (isWslCodex(inst)) {
+		const w = await probeWslCodex(inst, true)
+		bin = w?.bin || null
+	} else {
+		bin = resolveHarnessBinary(inst.driver, inst.binaryPath)?.bin || null
+	}
+	if (!bin) return { items: [] }
 	HREG.modelsCache.delete(inst.id)
-	return { items: await probeModels(inst, resolved.bin, buildInstanceEnv(inst)) }
+	return { items: await probeModels(inst, bin, buildInstanceEnv(inst), { force: true }) }
 }
 
 function harnessQuota() {
@@ -1827,7 +2625,8 @@ function cursorMcpPath() {
 // ---- Codex (<dataDir || ~/.codex>/config.toml [mcp_servers.<name>])
 
 function codexConfigPath(inst) {
-	return join(expandHome(inst?.dataDir) || join(HOME, '.codex'), 'config.toml')
+	const base = codexHomeDir(inst)
+	return base ? join(base, 'config.toml') : join(HOME, '.codex', 'config.toml')
 }
 
 function unquoteToml(raw) {
@@ -2051,7 +2850,8 @@ function listHarnessTargets() {
 		} else if (inst.driver === 'antigravity') {
 			targets.push({ harness: 'antigravity', instanceId: inst.id, label: inst.label || 'Antigravity', configPath: agyMcpPath(inst), installed: !!resolved })
 		} else if (inst.driver === 'codex') {
-			targets.push({ harness: 'codex', instanceId: inst.id, label: inst.label || 'Codex', configPath: codexConfigPath(inst), installed: !!resolved })
+			const ok = isWslCodex(inst) ? !!cachedWslCodexInfo(inst)?.bin : !!resolved
+			targets.push({ harness: 'codex', instanceId: inst.id, label: inst.label || 'Codex', configPath: codexConfigPath(inst), installed: ok })
 		} else if (inst.driver === 'claude') {
 			targets.push({ harness: 'claude', instanceId: inst.id, label: inst.label || 'Claude Code', configPath: claudeMcpPath(inst), installed: !!resolved })
 		} else if (inst.driver === 'acp') {

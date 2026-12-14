@@ -588,22 +588,52 @@ fn onRunFrame(raw_ctx: *anyopaque, link: *Link, body: []const u8) void {
 
 fn onRunEnd(raw_ctx: *anyopaque, _: *Link, err: ?[]const u8) void {
     const c: *RunCtx = @ptrCast(@alignCast(raw_ctx));
+    const g = util.gpa;
+    var arena: std.heap.ArenaAllocator = .init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
     var del_id: ?[]u8 = null;
     var fin_status: []const u8 = "done";
+    var err_frame: ?[]const u8 = null;
     mu.lockUncancelable(util.io);
     const r = runs_map.get(c.run_id);
     if (r) |x| {
         if (x.ended_at == null) x.ended_at = util.nowMs();
         if (eq(x.status, "running")) x.status = if (err != null) "failed" else "done";
         fin_status = x.status;
-        if (x.delegation_id) |d| del_id = util.gpa.dupe(u8, d) catch null;
+        if (err) |emsg| {
+            if (std.fmt.allocPrint(a, "{{\"type\":\"error\",\"message\":{f}}}", .{std.json.fmt(emsg, .{})})) |ef| {
+                err_frame = ef;
+                if (g.dupe(u8, ef)) |ef_copy| {
+                    if (x.frames.items.len >= max_frames) g.free(x.frames.orderedRemove(0));
+                    x.frames.append(g, ef_copy) catch g.free(ef_copy);
+                } else |_| {}
+            } else |_| {}
+        }
+        if (x.delegation_id) |d| del_id = g.dupe(u8, d) catch null;
     }
     mu.unlock(util.io);
+    if (err_frame) |ef| {
+        var hb: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&hb, "{{\"t\":\"harness-run-frame\",\"runId\":{f},\"frame\":", .{std.json.fmt(c.run_id, .{})})) |head| {
+            var targets: [256]*ws.Conn = undefined;
+            var n: usize = 0;
+            f().lock();
+            for (f().clients.values()) |cl| {
+                if (!cl.alive or n == targets.len) continue;
+                targets[n] = cl.conn;
+                n += 1;
+            }
+            f().unlock();
+            for (targets[0..n]) |cn| cn.writeParts(&.{ head, ef, "}" }, .text) catch {};
+        } else |_| {}
+    }
     if (r) |x| broadcastRun(x);
     if (del_id) |d| {
-        defer util.gpa.free(d);
+        defer g.free(d);
         completeDelegationAndWake(d, fin_status, null, err);
     }
+    pokePoll();
 }
 
 fn onRunRelease(raw_ctx: *anyopaque) void {
@@ -1035,7 +1065,8 @@ pub fn machineHarnessApi(req: *Request, mid: []const u8, s: []const []const u8, 
     }
     if (eq(s[0], "install") and m == .POST) {
         const res = try @import("api.zig").rpcEnvelope(a, mid, "harness/install", if (req.body.len > 0) req.body else "{\"driver\":\"antigravity\"}", 300_000);
-        f().store.audit(actor, "harness.install", mid, null, "antigravity", util.nowMs());
+        const drv = if (reqBody(req)) |v| (util.str(v, "driver") orelse "antigravity") else "antigravity";
+        f().store.audit(actor, "harness.install", mid, null, drv, util.nowMs());
         refreshMachine(a, mid);
         return server.respondJson(req, res.http, res.json);
     }
@@ -1057,7 +1088,7 @@ pub fn machineHarnessApi(req: *Request, mid: []const u8, s: []const []const u8, 
         const action = util.str(v, "action") orelse "start";
         const method = if (eq(action, "submit")) "harness/authSubmit" else if (eq(action, "cancel")) "harness/authCancel" else if (eq(action, "status")) "harness/authStatus" else "harness/authStart";
         const res = try @import("api.zig").rpcEnvelope(a, mid, method, req.body, 45_000);
-        if (eq(action, "submit") or eq(action, "status")) refreshMachine(a, mid);
+        if (eq(action, "submit") or eq(action, "status") or (util.boolean(v, "syncFromWindows") orelse false)) refreshMachine(a, mid);
         return server.respondJson(req, res.http, res.json);
     }
     return server.respondError(req, .not_found, "not-found", "unknown harness endpoint");

@@ -23,7 +23,7 @@ import { UsagePage } from './components/usage-page.js'
 import { SpotifyPage } from './components/spotify.js'
 import { YouTubePage, YouTubeDock } from './components/youtube.js'
 import { TwitterPage, TwitterDock } from './components/twitter.js'
-import { HarnessThreadView, HandoffDialog, DelegateDialog } from './components/harness.js'
+import { HarnessThreadView, HarnessModelPicker, HandoffDialog, DelegateDialog } from './components/harness.js'
 import { SchedulesPage } from './components/schedules.js'
 import { initSeen } from './lib/seen.js'
 import { handleKey, trackRecent } from './lib/keys.js'
@@ -115,6 +115,7 @@ function ModalLayer({ modal, top }) {
 	else if (kind === 'delegate') body = html`<${DelegateDialog} ...${props} onClose=${closeModal} />`
 	else if (kind === 'clickup-task') { size = 'wide'; body = html`<${ClickupTaskModal} ...${props} onClose=${closeModal} />` }
 	else if (kind === 'model-picker') { size = 'tall'; body = html`<${ModelPicker} machineId=${props.machineId} sel=${props.sel} note=${props.note} onPick=${(sel) => selectModel(props.machineId, props.sessionId, sel)} onClose=${closeModal} />` }
+	else if (kind === 'harness-model-picker') { size = 'tall'; body = html`<${HarnessModelPicker} ...${props} onClose=${closeModal} />` }
 	else if (kind === 'confirm') {
 		size = 'sm'
 		body = html`<div class="modal-body">

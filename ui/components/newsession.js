@@ -2,6 +2,7 @@
 import { html, useState, useEffect, useMemo } from '../lib/html.js'
 import { useStore, openModal, getState, toast } from '../lib/store.js'
 import * as A from '../lib/actions.js'
+import { watchHarnessRun } from '../lib/live.js'
 import { href, navigate } from '../lib/router.js'
 import { machineList } from '../lib/model.js'
 import { checkoutFor, worktreePathFor, createWorktree } from '../lib/repos.js'
@@ -9,6 +10,7 @@ import { Icon, ProviderIcon, Button, Spinner, MachineDot, ErrorBox, Field, Loadi
 import * as H from '../lib/harness.js'
 import { cx, modelLabel, shortPath, basename } from '../lib/util.js'
 import { ModelPicker } from './session.js'
+import { HarnessModelPicker, permLabel, permHint, defaultPermFor, loadHarnessPrefs, saveHarnessPrefs } from './harness.js'
 import { AccessSelect } from './access.js'
 import { accessOptions } from '../lib/access.js'
 import { DEFAULT_TEMPLATES } from '../lib/prefs.js'
@@ -50,7 +52,7 @@ export function DirBrowser({ machineId, value, onChange, home: homeHint }) {
 	</div>`
 }
 
-export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: initialCwd, worktree: initialWorktree, prompt: initialPrompt }) {
+export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: initialCwd, worktree: initialWorktree, prompt: initialPrompt, harness: initialHarness }) {
 	const machines = useStore((s) => s.machines)
 	const workspaces = useStore((s) => s.workspaces)
 	const repos = useStore((s) => s.repos)
@@ -58,14 +60,20 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 	const usable = machineList(machines).filter((m) => m.online && !m.readOnly)
 	const [mid, setMid] = useState(() => (initialMachine && usable.some((m) => m.id === initialMachine) ? initialMachine : (usable[0] && usable[0].id) || ''))
 	const [cwd, setCwd] = useState(initialCwd || '')
-	const [browse, setBrowse] = useState(!initialCwd)
 	const [model, setModel] = useState(null)
 	const [picking, setPicking] = useState(false)
+	const [pickingHModel, setPickingHModel] = useState(false)
 	const [prompt, setPrompt] = useState(initialPrompt || '')
-	const [harnessPick, setHarnessPick] = useState('dsh') // 'dsh' | instanceId | '<driver>:any'
-	const [hModel, setHModel] = useState('')
-	const [hPerm, setHPerm] = useState('auto')
 	const harnessState = useStore((s) => s.harness)
+	const hInstances = useMemo(() => H.instancesOn(harnessState, mid).filter((x) => x.enabled !== false && x.installed), [harnessState, mid])
+	const [harnessPick, setHarnessPick] = useState(() => {
+		if (initialHarness) return initialHarness
+		const saved = (loadHarnessPrefs().lastHarnessByMachine || {})[initialMachine || (usable[0] && usable[0].id) || '']
+		return saved || 'dsh'
+	})
+	const [hModel, setHModel] = useState('')
+	const [hEffort, setHEffort] = useState('')
+	const [hPerm, setHPerm] = useState('auto')
 	const templates = useStore((s) => (s.prefs && s.prefs.templates && s.prefs.templates.length ? s.prefs.templates : DEFAULT_TEMPLATES))
 	const [presets, setPresets] = useState(null)
 	const [preset, setPreset] = useState('')
@@ -84,10 +92,78 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 	const m = machines[mid]
 	const home = m && m.info && m.info.home
 	const quick = useMemo(() => ((workspaces[mid] && workspaces[mid].items) || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))).slice(0, 8), [workspaces, mid])
-	useEffect(() => { if (!initialCwd) setCwd(''); setModel(null); setHarnessPick('dsh'); setHModel('') }, [mid])
-	const hInstances = useMemo(() => H.instancesOn(harnessState, mid).filter((x) => x.enabled !== false && x.installed), [harnessState, mid])
+	// Keep the folder tree collapsed when recent workspace chips or an initial cwd exist so Model/Access/Prompt stay visible.
+	const [browse, setBrowse] = useState(() => !initialCwd && !((workspaces[initialMachine || (usable[0] && usable[0].id) || '']?.items || []).length))
+
+	const applyInstancePrefs = (targetMid, inst) => {
+		if (!inst) return
+		const pref = (loadHarnessPrefs().byInstance || {})[targetMid + '|' + inst.id] || {}
+		const models = Array.isArray(inst.models) ? inst.models : []
+		const pickedModel = pref.model !== undefined ? pref.model : (inst.defaultModel || '')
+		const mObj = models.find((x) => x.id === pickedModel) || (!pickedModel ? (models.find((x) => x.isDefault) || models[0] || null) : null)
+		const effs = (mObj && Array.isArray(mObj.efforts)) ? mObj.efforts : []
+		const pickedEff = effs.length ? (pref.effort && effs.includes(pref.effort) ? pref.effort : (mObj.defaultEffort || effs[0] || '')) : ''
+		const perms = (inst.capabilities && inst.capabilities.permissions) || ['auto', 'full-access']
+		const pickedPerm = (pref.perm && perms.includes(pref.perm)) ? pref.perm : defaultPermFor(inst)
+		setHModel(pickedModel)
+		setHEffort(pickedEff)
+		setHPerm(pickedPerm)
+	}
+
+	const selectHarness = (nextId) => {
+		setHarnessPick(nextId)
+		if (mid) saveHarnessPrefs((cur) => ({ ...cur, lastHarnessByMachine: { ...(cur.lastHarnessByMachine || {}), [mid]: nextId } }))
+		if (nextId !== 'dsh') {
+			const inst = hInstances.find((x) => x.id === nextId)
+			if (inst) applyInstancePrefs(mid, inst)
+		}
+	}
+
+	// Keep harness selection valid when switching machines (preserving driver when the new machine has it)
+	useEffect(() => {
+		if (!initialCwd) setCwd('')
+		setModel(null)
+		setPickingHModel(false)
+		if (harnessPick === 'dsh') return
+		const exact = hInstances.find((x) => x.id === harnessPick)
+		if (exact) { applyInstancePrefs(mid, exact); return }
+		const prevDriver = (harnessPick.split('-')[0] || '').toLowerCase()
+		const byDriver = hInstances.find((x) => x.driver === prevDriver || (prevDriver === 'agy' && x.driver === 'antigravity'))
+		if (byDriver) { setHarnessPick(byDriver.id); applyInstancePrefs(mid, byDriver) }
+		else { setHarnessPick('dsh'); setHModel(''); setHEffort('') }
+	}, [mid])
+
+	// Hydrate initial external harness prefs once instances are present
+	useEffect(() => {
+		if (harnessPick === 'dsh') return
+		const inst = hInstances.find((x) => x.id === harnessPick)
+		if (inst) applyInstancePrefs(mid, inst)
+		else if (hInstances.length) setHarnessPick('dsh')
+	}, [harnessPick === 'dsh' ? 'dsh' : (hInstances.find((x) => x.id === harnessPick)?.id || '')])
+
 	const hInst = hInstances.find((x) => x.id === harnessPick) || null
-	const isExternal = harnessPick !== 'dsh'
+	const isExternal = harnessPick !== 'dsh' && !!hInst
+	const hModels = (hInst && Array.isArray(hInst.models)) ? hInst.models : []
+	const hDefaultModel = hModels.find((x) => x.isDefault) || hModels[0] || null
+	const hActiveModelObj = hModels.find((x) => x.id === hModel) || (!hModel ? hDefaultModel : null)
+	const hEfforts = (hActiveModelObj && Array.isArray(hActiveModelObj.efforts)) ? hActiveModelObj.efforts : []
+	const hPerms = (hInst && hInst.capabilities && hInst.capabilities.permissions) || ['auto', 'full-access']
+
+	useEffect(() => {
+		if (!isExternal) return
+		if (!hEfforts.length) { if (hEffort) setHEffort(''); return }
+		if (!hEffort || !hEfforts.includes(hEffort)) setHEffort((hActiveModelObj && hActiveModelObj.defaultEffort) || hEfforts[0] || '')
+	}, [isExternal, hModel, hModels.length])
+
+	const persistCurrentHarnessPref = (nextM = hModel, nextE = hEffort, nextP = hPerm) => {
+		if (!mid || !hInst) return
+		saveHarnessPrefs((cur) => ({
+			...cur,
+			lastHarnessByMachine: { ...(cur.lastHarnessByMachine || {}), [mid]: hInst.id },
+			byInstance: { ...(cur.byInstance || {}), [mid + '|' + hInst.id]: { model: nextM, effort: nextE, perm: nextP } },
+		}))
+	}
+
 	// The machine's current default model, fetched fresh each time the dialog opens or the
 	// machine changes, so the label never shows a stale default.
 	const [hostDefault, setHostDefault] = useState(undefined)
@@ -143,13 +219,25 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 				if (!target) throw new Error('the machine did not report the new worktree folder')
 			}
 			if (isExternal) {
-				if (!prompt.trim()) { toast('Enter a first prompt to start this harness thread', 'error'); return }
-				const drv = harnessPick.endsWith(':any') ? harnessPick.slice(0, -4) : (hInst ? hInst.driver : 'antigravity')
-				const r = await H.runHarness(mid, { instanceId: harnessPick, driver: drv, cwd: target, prompt: prompt.trim(), model: hModel || undefined, permissionMode: hPerm || undefined })
+				if (!prompt.trim()) { toast('Enter a first prompt to start this ' + H.driverLabel(hInst.driver) + ' session', 'error'); return }
+				persistCurrentHarnessPref()
+				const r = await H.runHarness(mid, {
+					instanceId: hInst.id,
+					driver: hInst.driver,
+					cwd: target,
+					prompt: prompt.trim(),
+					model: hModel || undefined,
+					effort: hEffort || undefined,
+					permissionMode: hPerm || undefined,
+				})
 				onClose()
-				if (r && r.runId) navigate(href.harnessThread(mid, r.instanceId || harnessPick, r.runId))
+				if (r && r.runId) {
+					watchHarnessRun(r.runId)
+					navigate(href.harnessThread(mid, r.instanceId || hInst.id, r.runId))
+				}
 				return
 			}
+			saveHarnessPrefs((cur) => ({ ...cur, lastHarnessByMachine: { ...(cur.lastHarnessByMachine || {}), [mid]: 'dsh' } }))
 			const body = { machineId: mid, cwd: target }
 			if (prompt.trim()) body.prompt = prompt.trim()
 			if (model) body.model = model
@@ -161,7 +249,8 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 		} catch {} finally { setBusy(false) }
 	}
 	if (picking) return html`<${ModelPicker} machineId=${mid} sel=${model} allowDefault title="Model for the new session" note="Like DSH, choosing a model here also makes it this machine's default for new sessions." onPick=${async (sel) => setModel(sel && sel.model ? sel : null)} onClose=${() => setPicking(false)} />`
-	const canCreate = !!mid && !!cwd.trim() && !busy && (!worktree || (!!wtBranch.trim() && (wtMode !== 'pr' || !!wtPr)))
+	if (pickingHModel && hInst) return html`<${HarnessModelPicker} machineId=${mid} inst=${hInst} model=${hModel} effort=${hEffort} allowDefault onPick=${({ model: nextM, effort: nextE }) => { setHModel(nextM); setHEffort(nextE); persistCurrentHarnessPref(nextM, nextE, hPerm) }} onClose=${() => setPickingHModel(false)} />`
+	const canCreate = !!mid && !!cwd.trim() && !busy && (!isExternal || !!prompt.trim()) && (!worktree || (!!wtBranch.trim() && (wtMode !== 'pr' || !!wtPr)))
 	return html`<div class="modal-body">
 		<div class="modal-h"><h2>New session</h2><${Button} kind="ghost" size="sm" icon="x" onClick=${onClose} aria-label="Close" /></div>
 		${!usable.length ? html`<div class="pad"><${ErrorBox} error="No online, writable machine is available." /></div>` : html`
@@ -169,11 +258,14 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 			<${Field} label="Machine">
 				<div class="seg wrap">${usable.map((x) => html`<button key=${x.id} class=${cx('seg-btn', x.id === mid && 'on')} onClick=${() => setMid(x.id)}><${MachineDot} machine=${x} />${x.label}</button>`)}</div>
 			</${Field}>
-			${hInstances.length > 0 && html`<${Field} label="Harness & plan">
+			${hInstances.length > 0 && html`<${Field} label="Harness">
 				<div class="seg wrap">
-					<button class=${cx('seg-btn', harnessPick === 'dsh' && 'on')} onClick=${() => setHarnessPick('dsh')}><${ProviderIcon} driver="dsh" size=${13} />DSH</button>
-					${hInstances.map((i) => html`<button key=${i.id} class=${cx('seg-btn', harnessPick === i.id && 'on')} onClick=${() => { setHarnessPick(i.id); setHModel(i.defaultModel || ''); setHPerm(i.permissionMode || 'auto') }}><${ProviderIcon} driver=${i.driver} size=${13} />${i.label}</button>`)}
+					<button class=${cx('seg-btn', harnessPick === 'dsh' && 'on')} onClick=${() => selectHarness('dsh')}><${ProviderIcon} driver="dsh" size=${13} />DSH</button>
+					${hInstances.map((i) => html`<button key=${i.id} class=${cx('seg-btn', harnessPick === i.id && 'on')} title=${i.loggedIn === false ? i.label + ' (sign in needed)' : i.label} onClick=${() => selectHarness(i.id)}>
+						<${ProviderIcon} driver=${i.driver} size=${13} />${i.label}${i.wslDistro ? html`<span class="muted sm"> · WSL</span>` : ''}${i.loggedIn === false ? html`<span style="color:var(--warn,#f59e0b);margin-left:3px" title="Sign in needed">●</span>` : ''}
+					</button>`)}
 				</div>
+				${isExternal && hInst.loggedIn === false && html`<span class="field-hint" style="color:var(--warn,#f59e0b)">${hInst.label} is not signed in on ${(m && m.label) || mid}. <a href=${href.settings('providers')} onClick=${onClose}>Sign in in Settings → Providers</a>.</span>`}
 			</${Field}>`}
 			<${Field} label="Working directory">
 				<div class="row">
@@ -208,33 +300,46 @@ export function NewSessionDialog({ onClose, machineId: initialMachine, cwd: init
 					<span class="field-hint">${repo.github ? repo.github.owner + '/' + repo.github.name : repo.path}${wtMode === 'pr' && wtPr ? ' · PR #' + wtPr : ''} · branch ${wtBranch || '…'} · git worktree add</span>
 				</div>`}
 			</${Field}>`}
-			${isExternal ? html`<${Field} label="Harness model & mode">
-				<div class="row wrap">
-					${hInst && hInst.models && hInst.models.length > 0 && html`<select class="input grow" value=${hModel} onChange=${(e) => setHModel(e.currentTarget.value)}><option value="">Instance default</option>${hInst.models.map((x) => html`<option key=${x.id} value=${x.id}>${x.name || x.id}</option>`)}</select>`}
-					<select class="input" value=${hPerm} onChange=${(e) => setHPerm(e.currentTarget.value)}>${((hInst && hInst.capabilities && hInst.capabilities.permissions) || ['auto', 'full-access']).map((p) => html`<option key=${p} value=${p}>${p}</option>`)}</select>
-				</div>
-			</${Field}>` : html`<${Field} label="Model">
+			${isExternal ? html`
+				<${Field} label="Model" hint=${hActiveModelObj && hActiveModelObj.description ? hActiveModelObj.description : (hModels.length ? hModels.length + ' models available — click to search or refresh' : 'Click to load models from ' + hInst.label)}>
+					<button class="input as-btn" onClick=${() => setPickingHModel(true)} title=${(hActiveModelObj && hActiveModelObj.id) || hModel || 'Default model'}>
+						<${ProviderIcon} driver=${hInst.driver} size=${13} />
+						${hModel
+							? html`${(hActiveModelObj && hActiveModelObj.name) || hModel}${hEffort ? html`<span class="muted sm"> · ${hEffort}</span>` : ''}`
+							: hDefaultModel
+								? html`${hDefaultModel.name || hDefaultModel.id}<span class="muted sm"> · default${hEffort ? ' · ' + hEffort : ''}</span>`
+								: 'Default model'}
+						<${Icon} name="chevD" size=${12} />
+					</button>
+				</${Field}>
+				${hEfforts.length > 0 && html`<${Field} label="Reasoning effort">
+					<div class="seg wrap">${hEfforts.map((e) => html`<button key=${e} class=${cx('seg-btn', hEffort === e && 'on')} onClick=${() => { setHEffort(e); persistCurrentHarnessPref(hModel, e, hPerm) }}>${e}</button>`)}</div>
+				</${Field}>`}
+				<${Field} label="Access" hint=${permHint(hPerm)}>
+					<div class="seg wrap">${hPerms.map((p) => html`<button key=${p} class=${cx('seg-btn', hPerm === p && 'on')} onClick=${() => { setHPerm(p); persistCurrentHarnessPref(hModel, hEffort, p) }}>${permLabel(p)}</button>`)}</div>
+				</${Field}>
+			` : html`<${Field} label="Model">
 				<button class="input as-btn" onClick=${() => setPicking(true)} title=${(model || hostDefault) ? (model || hostDefault).provider + ' / ' + (model || hostDefault).model : ''}><${Icon} name="sparkle" size=${13} />${model ? modelLabel(model) : hostDefault === undefined ? html`<span class="muted">Loading ${(m && m.label) || 'machine'} default…</span>` : hostDefault ? html`${modelLabel(hostDefault)}<span class="muted sm"> · ${(m && m.label) || 'machine'} default</span>` : 'Host default'}<${Icon} name="chevD" size=${12} /></button>
 			</${Field}>`}
-			${presets && presets.length > 0 && html`<${Field} label="Agent preset">
+			${!isExternal && presets && presets.length > 0 && html`<${Field} label="Agent preset">
 				<select class="input" value=${preset} onChange=${(e) => setPreset(e.currentTarget.value)}>
 					<option value="">Host default (${(presets.find((p) => p.isDefault) || {}).name || (presets.find((p) => p.isDefault) || {}).id || 'default'})</option>
 					${presets.map((p) => html`<option value=${p.id} title=${p.description || ''}>${p.name || p.id}${p.name && p.name !== p.id ? ' (' + p.id + ')' : ''}</option>`)}
 				</select>
 			</${Field}>`}
-			<${Field} label="Access" hint="Sandbox and approvals for this session. Change it any time from the session header.">
+			${!isExternal && html`<${Field} label="Access" hint="Sandbox and approvals for this session. Change it any time from the session header.">
 				<${AccessSelect} value=${access} onChange=${setAccessPick} options=${accessOpts} />
-			</${Field}>
-			<${Field} label="First prompt" hint="Optional. Cmd/Ctrl+Enter to create.">
+			</${Field}>`}
+			<${Field} label="First prompt" hint=${isExternal ? 'Required to start a ' + H.driverLabel(hInst.driver) + ' thread. Cmd/Ctrl+Enter to start.' : 'Optional. Cmd/Ctrl+Enter to create.'}>
 				${templates.length > 0 && html`<div class="quick">${templates.map((t) => html`<button key=${t.id} class="qchip" title=${t.text} onClick=${() => setPrompt(t.text)}><${Icon} name="template" size=${11} />${t.name}</button>`)}</div>`}
-				<textarea class="input" rows="4" placeholder="What should the agent do?" value=${prompt} onInput=${(e) => setPrompt(e.currentTarget.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() } }}></textarea>
+				<textarea class="input" rows="4" placeholder=${isExternal ? 'Message ' + hInst.label + '…' : 'What should the agent do?'} value=${prompt} onInput=${(e) => setPrompt(e.currentTarget.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() } }}></textarea>
 			</${Field}>
 		</div>
 		<div class="modal-f">
 			<span class="muted sm mono ellipsis">${m ? m.label + ':' + (shortPath(worktree ? shownDir : cwd, home) || '…') : ''}</span>
 			<span class="grow"></span>
 			<${Button} kind="ghost" onClick=${onClose}>Cancel</${Button}>
-			<${Button} kind="primary" icon=${worktree ? 'gitBranch' : 'plus'} loading=${busy} disabled=${!canCreate} onClick=${submit}>${worktree ? 'Create in worktree' : 'Create session'}</${Button}>
+			<${Button} kind="primary" icon=${worktree ? 'gitBranch' : 'plus'} loading=${busy} disabled=${!canCreate} onClick=${submit}>${worktree ? 'Create in worktree' : isExternal ? ('Start ' + H.driverLabel(hInst.driver)) : 'Create session'}</${Button}>
 		</div>`}
 	</div>`
 }

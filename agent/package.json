@@ -1,6 +1,6 @@
 {
   "name": "dsh-fleet-agent",
-  "version": "0.9.7",
+  "version": "0.9.11",
   "description": "Connect a DSH host (web or Desktop) to a DSH Fleet control-plane hub over the tailnet; also bridges the local Cursor CLI",
   "type": "module",
   "main": "index.mjs",
