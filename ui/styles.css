@@ -810,7 +810,8 @@ a.stat:hover { border-color: var(--border-2); text-decoration: none; }
 .tool-name { font-family: var(--mono); font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--text-2); flex: none; }
 .tool-sum { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--fs-md); }
 .tool-subs { font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-4); white-space: nowrap; }
-@media (max-width: 899px) { .tool-subs { display: none; } .tool-h { min-height: 40px; } }
+.tool-subs.live { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 899px) { .tool-subs:not(.live) { display: none; } .tool-h { min-height: 40px; } }
 .tool-b { padding: var(--sp-1) var(--sp-25) var(--sp-25); display: flex; flex-direction: column; gap: var(--sp-2); border-top: 1px solid var(--border-1); }
 .tool-wait { font-size: var(--fs-sm); color: var(--text-3); }
 .pane { min-width: 0; }

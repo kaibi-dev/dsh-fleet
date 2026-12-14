@@ -490,6 +490,10 @@ fn acceptLoop(server: *Io.net.Server, origin: Origin) void {
             util.sleepMs(200);
             continue;
         };
+        if (origin != .unix) {
+            const one: c_int = 1;
+            std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+        }
         const t = std.Thread.spawn(.{ .stack_size = 2 << 20 }, handleConn, .{ stream, origin }) catch {
             stream.close(util.io);
             continue;

@@ -103,7 +103,15 @@ export function imageRefsOf(content) {
 		if (!b || b.type !== 'image') continue
 		const a = b.attachment && typeof b.attachment === 'object' ? b.attachment : b
 		if (typeof a.attachmentId === 'string' && a.attachmentId) {
-			out.push({ attachmentId: a.attachmentId, mediaType: a.mediaType ?? b.mediaType ?? null, width: a.width ?? null, height: a.height ?? null, bytes: a.bytes ?? null, name: a.name ?? b.name ?? null })
+			out.push({
+				attachmentId: a.attachmentId,
+				mediaType: a.mediaType ?? b.mediaType ?? null,
+				width: a.width ?? null,
+				height: a.height ?? null,
+				bytes: a.bytes ?? null,
+				name: a.name ?? b.name ?? null,
+				originalDimensions: a.originalDimensions ?? null,
+			})
 		} else if (typeof b.data === 'string' && b.data && typeof b.mediaType === 'string') {
 			out.push({ attachmentId: null, inline: 'data:' + b.mediaType + ';base64,' + b.data, mediaType: b.mediaType, width: null, height: null, bytes: null, name: b.name ?? null })
 		}
@@ -125,13 +133,26 @@ export function thumbBox(w, h, max = 240, min = 48) {
 const cache = new Map()
 const MAX_CACHED = 120
 
-/** Object URL of one durable image, loaded once per tab. read(machineId, sessionId, id) -> { attachment, data }. */
+/** Build a DSH 0.2.x ImageAttachmentRef from a parsed image ref, or null if required fields are missing. */
+export function attachmentRefOf(ref) {
+	if (!ref || typeof ref !== 'object' || typeof ref.attachmentId !== 'string' || !ref.attachmentId) return null
+	if (typeof ref.mediaType !== 'string' || !ref.mediaType) return null
+	if (typeof ref.bytes !== 'number' || typeof ref.width !== 'number' || typeof ref.height !== 'number') return null
+	const out = { attachmentId: ref.attachmentId, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height }
+	if (typeof ref.name === 'string' && ref.name) out.name = ref.name
+	if (ref.originalDimensions && typeof ref.originalDimensions.width === 'number' && typeof ref.originalDimensions.height === 'number') {
+		out.originalDimensions = { width: ref.originalDimensions.width, height: ref.originalDimensions.height }
+	}
+	return out
+}
+
+/** Object URL of one durable image, loaded once per tab. read(machineId, sessionId, ref) -> { attachment, data }. */
 export function loadImage(read, machineId, sessionId, ref) {
 	if (ref.inline) return Promise.resolve(ref.inline)
 	const key = machineId + '|' + ref.attachmentId
 	let e = cache.get(key)
 	if (e) { cache.delete(key); cache.set(key, e); return e }
-	e = read(machineId, sessionId, ref.attachmentId).then((v) => {
+	e = read(machineId, sessionId, ref).then((v) => {
 		if (!v || typeof v.data !== 'string') throw new Error('image unavailable')
 		const mt = (v.attachment && v.attachment.mediaType) || ref.mediaType || 'image/png'
 		const bin = atob(v.data)

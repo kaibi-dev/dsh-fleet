@@ -140,14 +140,16 @@ export function ToolCard({ t, live, running }) {
 			${open && t.result && !t.result.isError && html`<${Pane} label="result" text=${prettyResult(t.result.text)} />`}
 		</div>
 	</div>`
+	const activeSub = subs.find((s) => !s.done) || null
 	return html`<div class=${cx('tool', 'st-' + st, open && 'open')}>
 		<button class="tool-h" onClick=${() => setOpen(!open)} aria-expanded=${open}>
 			<span class="tool-st">${st === 'run' ? html`<${Spinner} size=${11} />` : st === 'err' ? html`<${Icon} name="x" size=${12} />` : st === 'ok' ? html`<${Icon} name="check" size=${12} />` : html`<${Icon} name="clock" size=${12} />`}</span>
 			<span class="tool-name">${t.name}</span>
 			<span class="tool-sum">${t.summary || (shell && t.args ? oneLine(String(t.args.command || '')).slice(0, 160) : '') || (t.orphan && t.result ? truncateRes(t.result.text) : '')}</span>
 			${shell && html`<${ShellStatusChip} result=${t.result} />`}
-			${subEdits.length > 0 && html`<span class="tool-subs"><${Icon} name="pencil" size=${10} /> ${subEdits.length === 1 ? baseName(subEdits[0].path) : subEdits.length + ' files'}</span>`}
-			${subs.length > 0 && !subEdits.length && html`<span class="tool-subs">${subs.map((s) => s.name).filter((v, i, a) => a.indexOf(v) === i).slice(0, 3).join(', ')}${subs.length > 1 ? ' ×' + subs.length : ''}</span>`}
+			${activeSub && html`<span class="tool-subs live" title=${activeSub.summary || activeSub.name}><${Spinner} size=${9} /> ${activeSub.name}${activeSub.summary ? ': ' + truncate(activeSub.summary, 42) : ''}</span>`}
+			${!activeSub && subEdits.length > 0 && html`<span class="tool-subs"><${Icon} name="pencil" size=${10} /> ${subEdits.length === 1 ? baseName(subEdits[0].path) : subEdits.length + ' files'}</span>`}
+			${!activeSub && subs.length > 0 && !subEdits.length && html`<span class="tool-subs">${subs.map((s) => s.name).filter((v, i, a) => a.indexOf(v) === i).slice(0, 3).join(', ')}${subs.length > 1 ? ' ×' + subs.length : ''}</span>`}
 			<${Icon} name="chevR" size=${13} class="chev" />
 		</button>
 		${!open && errLine && html`<button class="tool-err" onClick=${() => setOpen(true)} title="Show details"><${Icon} name="alert" size=${12} /><span>${errLine}</span></button>`}
@@ -226,7 +228,23 @@ export function StreamBubble({ item }) {
 
 function tryJson(s) { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : undefined } catch { return undefined } }
 function codeOf(args) { try { const v = JSON.parse(args); return typeof v.code === 'string' ? v.code : null } catch { const m = /"code"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(args || ''); if (!m) return null; try { return JSON.parse('"' + m[1] + '"') } catch { return m[1] } } }
-function summarizeArgs(args) { const m = /"description"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(args || ''); return m ? m[1] : '' }
+const STREAM_SUMMARY_KEYS = ['description', 'command', 'cmd', 'file_path', 'filePath', 'path', 'pattern', 'query', 'url', 'prompt', 'objective', 'title']
+function summarizeArgs(args) {
+	if (!args) return ''
+	const parsed = tryJson(args)
+	if (parsed) {
+		for (const k of STREAM_SUMMARY_KEYS) {
+			if (typeof parsed[k] === 'string' && parsed[k].trim()) return parsed[k].split('\n')[0].slice(0, 160)
+		}
+	}
+	for (const k of STREAM_SUMMARY_KEYS) {
+		const m = new RegExp('"' + k + '"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)').exec(args)
+		if (m && m[1]) {
+			try { return JSON.parse('"' + m[1] + '"').split('\n')[0].slice(0, 160) } catch { return m[1].split('\n')[0].slice(0, 160) }
+		}
+	}
+	return ''
+}
 
 /**
  * "Fork from here" under each ended turn, like DSH's branch action: the fork keeps every

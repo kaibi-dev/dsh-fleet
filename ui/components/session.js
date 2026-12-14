@@ -404,7 +404,12 @@ function TranscriptPane({ fol, sub, machine, session, pending, onFork, onReply, 
 	const items = useMemo(() => (tr ? buildItems(tr) : []), [tr])
 	const imageScope = useMemo(() => (fol ? { machineId: fol.machineId, sessionId: fol.sessionId } : null), [fol && fol.machineId, fol && fol.sessionId])
 	const running = !!(session && session.running)
-	const sig = items.length + ':' + (items.length ? JSON.stringify(items[items.length - 1].blocks ? items[items.length - 1].blocks.map((b) => (b.text || '').length + (b.args || '').length) : items[items.length - 1].key) : '') + ':' + pending.length
+	const last = items.length ? items[items.length - 1] : null
+	const sig = items.length + ':' + (last
+		? (last.blocks
+			? last.blocks.map((b) => (b.text || '').length + ':' + (b.args || '').length + ':' + (b.name || '')).join(',')
+			: last.key + ':' + (last.subcalls ? last.subcalls.length + '/' + last.subcalls.filter((x) => x.done).length : '') + ':' + (last.result ? 1 : 0))
+		: '') + ':' + pending.length
 
 	const onScroll = () => {
 		const el = scroller.current

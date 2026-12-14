@@ -1,6 +1,6 @@
 // Run: node ui/lib/images.test.mjs
 import assert from 'node:assert/strict'
-import { imageTypeOf, filesFromTransfer, transferHasFiles, admitImages, imageRefsOf, thumbBox, MAX_IMAGES } from './images.js'
+import { imageTypeOf, filesFromTransfer, transferHasFiles, admitImages, imageRefsOf, attachmentRefOf, thumbBox, MAX_IMAGES } from './images.js'
 import { contentParts, buildItems, emptyTranscript, addEvents } from './transcript.js'
 
 let passed = 0
@@ -82,6 +82,20 @@ test('thumbBox: keeps aspect ratio, never upscales, keeps thin strips clickable'
 	assert.deepEqual(thumbBox(491, 1589, 240), { width: 74, height: 240 })
 	assert.deepEqual(thumbBox(3636, 20, 240), { width: 240, height: 48 }, 'a thin strip gets a clickable floor')
 	assert.deepEqual(thumbBox(null, null, 240), { width: 240, height: 149 })
+})
+
+test('attachmentRefOf builds DSH 0.2 ImageAttachmentRef with optional name and originalDimensions', () => {
+	const [ref] = imageRefsOf([{ type: 'image', attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 76032, width: 540, height: 480, name: 'steam_install.png', originalDimensions: { width: 1080, height: 960 } } }])
+	assert.deepEqual(attachmentRefOf(ref), {
+		attachmentId: 'sha256:abc',
+		mediaType: 'image/png',
+		bytes: 76032,
+		width: 540,
+		height: 480,
+		name: 'steam_install.png',
+		originalDimensions: { width: 1080, height: 960 },
+	})
+	assert.equal(attachmentRefOf({ attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: null, width: 10, height: 10 }), null)
 })
 
 console.log(passed + ' passed')

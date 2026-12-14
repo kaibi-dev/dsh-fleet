@@ -154,7 +154,7 @@ export function unwatchRun(runId) { replays.delete(runId) }
 export function watchHarnessRun(runId) {
 	if (!runId || harnessReplays.has(runId)) return
 	harnessReplays.add(runId)
-	patch('harness', (h) => ({ ...h, frames: { ...h.frames, [runId]: h.frames[runId] || [] } }))
+	patch('harness', (h) => ({ ...h, frames: { ...h.frames, [runId]: [] } }))
 	sendRaw({ t: 'harness-run-replay', runId })
 }
 export function unwatchHarnessRun(runId) { harnessReplays.delete(runId) }

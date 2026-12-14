@@ -2,14 +2,26 @@
 import { api, get, post, patchReq, del, rpc, errorText } from './api.js'
 import { getState, setState, patch, toast } from './store.js'
 import { enc, asList, ikey, skey } from './util.js'
+import { attachmentRefOf } from './images.js'
 
 const M = (m) => '/api/v1/machines/' + enc(m)
 
 // ---------- sessions ----------
 /** images: [{ mediaType, data (base64), name? }], sent before the text as the DSH composer does. */
 export const sendPrompt = (m, s, text, mode = 'queue', images) => post(M(m) + '/sessions/' + enc(s) + '/prompt', images && images.length ? { text, mode, images } : { text, mode })
-/** One durable image of a session as { attachment, data (base64) }; the host checks the session references it. */
-export const readAttachment = (m, s, attachmentId) => rpc(m, 'session/attachment', { request: { sessionId: s, attachmentId } }, { quiet: true })
+/** One durable image of a session as { attachment, data (base64) }. Supports DSH >= 0.2 ({sessionId, attachment}) and 0.1.x ({sessionId, attachmentId}). */
+export async function readAttachment(m, s, refOrId) {
+	const att = attachmentRefOf(refOrId)
+	const id = typeof refOrId === 'string' ? refOrId : refOrId && refOrId.attachmentId
+	if (att) {
+		try {
+			return await rpc(m, 'session/attachment', { request: { sessionId: s, attachment: att } }, { quiet: true })
+		} catch (e) {
+			if (!id || (e && e.code !== 'gateway/input-invalid')) throw e
+		}
+	}
+	return rpc(m, 'session/attachment', { request: { sessionId: s, attachmentId: id } }, { quiet: true })
+}
 export const cancelSession = (m, s) => rpc(m, 'session/cancel', { request: { sessionId: s } })
 /**
  * Fork a session at a completed turn, like DSH: atSeq picks the first turn/end at or after

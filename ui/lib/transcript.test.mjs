@@ -179,4 +179,42 @@ test('DSH 0.2 inbox projection and agent/inbox/spliced track queued and steering
 	assert.deepEqual(effectiveQueue({ control: { queue: [{ id: 'q1', placement: 'queue' }] } }, legacyTr), [{ id: 'q1', placement: 'queue' }])
 })
 
+test('snapshot.assistantStream hydrates in-flight tool calls and deduplicates overlapping chunks', () => {
+	let tr = applyFrame(emptyTranscript(), {
+		type: 'snapshot',
+		header: {},
+		cursor: 14,
+		projections: { asOfSeq: 14, values: {} },
+		records: [],
+		assistantStream: {
+			revision: 4,
+			activeAttempt: {
+				attemptId: 's1:1',
+				startedAfterSeq: 14,
+				turn: 1,
+				step: 1,
+				nextIndex: 3,
+				stream: [
+					{ type: 'chunk', time: 1, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+					{ type: 'reasoning-chunks', index: 0, texts: ['Check ', 'file'] },
+					{ type: 'chunk', time: 2, chunk: { type: 'block-start', index: 1, blockType: 'tool-call' } },
+					{ type: 'tool-call-chunks', index: 1, id: 'c1', name: 'edit', args: ['{"file_path":"a.js"'] },
+				],
+			},
+		},
+	})
+	let streamItem = buildItems(tr).find((i) => i.kind === 'stream')
+	assert.ok(streamItem, 'in-flight stream hydrated from snapshot')
+	assert.equal(streamItem.blocks[0].text, 'Check file')
+	assert.equal(streamItem.blocks[1].type, 'tool-call')
+	assert.equal(streamItem.blocks[1].name, 'edit')
+	assert.equal(streamItem.blocks[1].args, '{"file_path":"a.js"')
+	// Overlapping chunk with index < nextIndex is ignored
+	tr = applyFrame(tr, { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 's1:1', index: 2, chunk: { type: 'tool-call-delta', index: 1, id: 'c1', name: 'edit', argumentsDelta: 'DUP' } } })
+	// Next chunk with index === nextIndex appends cleanly
+	tr = applyFrame(tr, { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 's1:1', index: 3, chunk: { type: 'tool-call-delta', index: 1, id: 'c1', name: 'edit', argumentsDelta: ',"old_string":"x"}' } } })
+	streamItem = buildItems(tr).find((i) => i.kind === 'stream')
+	assert.equal(streamItem.blocks[1].args, '{"file_path":"a.js","old_string":"x"}')
+})
+
 console.log(`\n${passed} tests passed`)

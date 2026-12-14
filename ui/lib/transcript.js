@@ -123,7 +123,7 @@ export function applyFrame(tr, frame) {
 				inbox,
 				inboxSeq,
 				events,
-				streams: {},
+				streams: hydrateStreams(frame.assistantStream),
 			}
 		}
 		case 'event': {
@@ -150,11 +150,45 @@ export const oldestSeq = (tr) => (tr.events.length ? tr.events[0].seq : null)
 
 // ---------- assistant stream (provisional bubble) ----------
 
+function applyStreamRecord(s, rec) {
+	if (!rec || typeof rec !== 'object') return s
+	switch (rec.type) {
+		case 'chunk':
+			return rec.chunk ? applyChunk(s, rec.chunk) : s
+		case 'text-chunks':
+			return applyChunk(s, { type: 'text-delta', index: rec.index, text: Array.isArray(rec.texts) ? rec.texts.join('') : '' })
+		case 'reasoning-chunks':
+			return applyChunk(s, { type: 'reasoning-delta', index: rec.index, text: Array.isArray(rec.texts) ? rec.texts.join('') : '' })
+		case 'tool-call-chunks':
+			return applyChunk(s, { type: 'tool-call-delta', index: rec.index, id: rec.id, name: rec.name, argumentsDelta: Array.isArray(rec.args) ? rec.args.join('') : '' })
+		default:
+			return s
+	}
+}
+
+function hydrateStreams(baseline) {
+	const att = baseline && baseline.activeAttempt
+	if (!att || typeof att !== 'object') return {}
+	const id = att.attemptId ?? '_'
+	let s = {
+		attemptId: id,
+		startedAfterSeq: att.startedAfterSeq ?? null,
+		turn: att.turn ?? null,
+		step: att.step ?? null,
+		nextIndex: Number.isInteger(att.nextIndex) ? att.nextIndex : 0,
+		blocks: [],
+		usage: null,
+		finished: false,
+	}
+	for (const rec of Array.isArray(att.stream) ? att.stream : []) s = applyStreamRecord(s, rec)
+	return { [id]: s }
+}
+
 function applyStream(tr, f) {
 	if (!f || typeof f !== 'object') return tr
 	const id = f.attemptId ?? '_'
 	if (f.type === 'start') {
-		return { ...tr, streams: { ...tr.streams, [id]: { attemptId: id, startedAfterSeq: f.startedAfterSeq ?? null, turn: f.turn ?? null, step: f.step ?? null, blocks: [], usage: null, finished: false } } }
+		return { ...tr, streams: { ...tr.streams, [id]: { attemptId: id, startedAfterSeq: f.startedAfterSeq ?? null, turn: f.turn ?? null, step: f.step ?? null, nextIndex: 0, blocks: [], usage: null, finished: false } } }
 	}
 	if (f.type === 'end') {
 		if (!(id in tr.streams)) return tr
@@ -163,8 +197,11 @@ function applyStream(tr, f) {
 		return { ...tr, streams }
 	}
 	if (f.type === 'chunk' && f.chunk) {
-		const prev = tr.streams[id] || { attemptId: id, startedAfterSeq: null, turn: null, step: null, blocks: [], usage: null, finished: false }
-		return { ...tr, streams: { ...tr.streams, [id]: applyChunk(prev, f.chunk) } }
+		const prev = tr.streams[id] || { attemptId: id, startedAfterSeq: null, turn: null, step: null, nextIndex: 0, blocks: [], usage: null, finished: false }
+		if (Number.isInteger(f.index) && Number.isInteger(prev.nextIndex) && f.index < prev.nextIndex) return tr
+		const next = applyChunk(prev, f.chunk)
+		if (Number.isInteger(f.index)) next.nextIndex = f.index + 1
+		return { ...tr, streams: { ...tr.streams, [id]: next } }
 	}
 	return tr
 }
